@@ -120,14 +120,27 @@ class SellerInfoSerializer(serializers.ModelSerializer):
         return 0
 
 
-def validate_category_parent(category_instance, parent):
-    """Shared cycle, self-reference, status, and max-depth validation for Category nesting."""
+def validate_category_parent(category_instance, parent, user=None):
+    """Shared cycle, self-reference, status, ownership, and max-depth validation for Category nesting."""
     if parent is None:
         return
     if category_instance and category_instance.id and parent.id == category_instance.id:
         raise serializers.ValidationError({'parent': 'A category cannot be its own parent.'})
     if parent.approval_status == 'REJECTED':
         raise serializers.ValidationError({'parent': 'Cannot nest under a rejected category.'})
+
+    changing_parent = (
+        category_instance is None
+        or category_instance._state.adding
+        or category_instance.parent_id != parent.id
+    )
+    if changing_parent and not parent.is_active:
+        raise serializers.ValidationError({'parent': 'Cannot nest under an inactive category.'})
+
+    if user is not None and getattr(user, 'role', None) == 'SELLER':
+        if parent.approval_status != 'APPROVED' and parent.owner_id != user.id:
+            raise serializers.ValidationError({'parent': "Cannot nest under another seller's pending category."})
+
     if category_instance and category_instance.id and not category_instance._state.adding:
         if parent.id in category_instance.get_descendant_ids():
             raise serializers.ValidationError({'parent': 'Cannot assign a descendant category as parent (cycle detected).'})
@@ -138,6 +151,22 @@ def validate_category_parent(category_instance, parent):
     if parent_depth + subtree_depth > Category.MAX_DEPTH:
         raise serializers.ValidationError(
             {'parent': f'Maximum category nesting depth is {Category.MAX_DEPTH} levels.'}
+        )
+
+
+def validate_unique_category_name(name, parent, exclude_id=None):
+    """Ensure sibling categories under the same parent do not collide case-insensitively."""
+    cleaned = (name or '').strip()
+    if not cleaned:
+        raise serializers.ValidationError({'name': 'Category name is required.'})
+    qs = Category.objects.filter(name__iexact=cleaned, parent=parent)
+    if exclude_id:
+        qs = qs.exclude(id=exclude_id)
+    conflict = qs.first()
+    if conflict:
+        scope = f'under "{parent.name}"' if parent else 'at the top level'
+        raise serializers.ValidationError(
+            {'name': f'A category named "{conflict.name}" already exists {scope}.'}
         )
 
 
@@ -176,7 +205,16 @@ class CategorySerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         parent = attrs.get('parent', getattr(self.instance, 'parent', None))
-        validate_category_parent(self.instance, parent)
+        req = self.context.get('request')
+        user = getattr(req, 'user', None) if req else None
+        validate_category_parent(self.instance, parent, user=user)
+        if 'name' in attrs or 'parent' in attrs:
+            target_name = attrs.get('name', getattr(self.instance, 'name', ''))
+            validate_unique_category_name(
+                target_name,
+                parent,
+                exclude_id=self.instance.id if self.instance else None,
+            )
         if 'slug' in attrs and not attrs['slug']:
             if self.instance is not None:
                 attrs.pop('slug')
@@ -253,7 +291,8 @@ class CategorySerializer(serializers.ModelSerializer):
 
 class CategoryChangeRequestSerializer(serializers.ModelSerializer):
     """Serializer for category change requests (edit/delete) pending admin approval."""
-    category_name = serializers.CharField(source='category.name', read_only=True)
+    category_name = serializers.SerializerMethodField(read_only=True)
+    proposed_changes_summary = serializers.SerializerMethodField(read_only=True)
     requested_by_name = serializers.SerializerMethodField(read_only=True)
     reviewed_by_name = serializers.SerializerMethodField(read_only=True)
 
@@ -261,10 +300,58 @@ class CategoryChangeRequestSerializer(serializers.ModelSerializer):
         model = CategoryChangeRequest
         fields = [
             'id', 'category', 'category_name', 'change_type', 'proposed_changes',
-            'status', 'rejection_reason', 'requested_by', 'requested_by_name',
-            'created_at', 'reviewed_at', 'reviewed_by', 'reviewed_by_name'
+            'proposed_changes_summary', 'status', 'rejection_reason',
+            'requested_by', 'requested_by_name', 'created_at', 'reviewed_at',
+            'reviewed_by', 'reviewed_by_name',
         ]
         read_only_fields = ['id', 'requested_by', 'created_at', 'reviewed_at', 'reviewed_by']
+
+    def get_category_name(self, obj):
+        if obj.category:
+            return obj.category.name
+        return obj.category_name_snapshot or 'Deleted category'
+
+    def _resolve_parent_label(self, raw_id):
+        if not raw_id:
+            return 'Top-Level (None)'
+        lookup = self.context.get('cat_name_lookup')
+        if lookup is not None and str(raw_id) in lookup:
+            return lookup[str(raw_id)]
+        name = Category.objects.filter(id=raw_id).values_list('name', flat=True).first()
+        return name or str(raw_id)
+
+    def get_proposed_changes_summary(self, obj):
+        if obj.change_type == 'DELETE':
+            return [{'field': 'delete', 'label': 'Action', 'current': 'Active category', 'proposed': 'Delete / Deactivate'}]
+        proposed = obj.proposed_changes or {}
+        if not isinstance(proposed, dict):
+            return []
+        labels = {
+            'name': 'Name',
+            'parent': 'Parent Category',
+            'description': 'Description',
+            'icon': 'Icon',
+            'is_active': 'Active Status',
+        }
+        cat = obj.category
+        summary = []
+        for key, new_val in proposed.items():
+            if key == 'parent':
+                cur_display = self._resolve_parent_label(cat.parent_id) if cat else '—'
+                new_display = self._resolve_parent_label(new_val)
+            elif key == 'is_active':
+                cur_display = ('Active' if cat.is_active else 'Inactive') if cat else '—'
+                new_display = 'Active' if new_val else 'Inactive'
+            else:
+                cur_display = (getattr(cat, key, '') or '—') if cat else '—'
+                new_display = new_val if (new_val is not None and new_val != '') else '—'
+            summary.append({
+                'field': key,
+                'label': labels.get(key, key.replace('_', ' ').title()),
+                'current': cur_display,
+                'proposed': new_display,
+            })
+        return summary
 
     def get_requested_by_name(self, obj):
         u = obj.requested_by

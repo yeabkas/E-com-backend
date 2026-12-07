@@ -18,7 +18,9 @@ urlpatterns = [
     path('admin/import-products/', views.AdminProductImportView.as_view(), name='admin-product-import'),
     # Category approval workflow
     path('admin/categories/<uuid:pk>/approve/', views.CategoryApprovalView.as_view(), name='category-approve'),
+    path('admin/categories/<uuid:pk>/reject/', views.CategoryRejectView.as_view(), name='category-reject'),
     path('admin/change-requests/', views.ChangeRequestListView.as_view(), name='change-request-list'),
     path('admin/change-requests/<uuid:pk>/approve/', views.ChangeRequestApprovalView.as_view(), name='change-request-approve'),
+    path('admin/change-requests/<uuid:pk>/reject/', views.ChangeRequestRejectView.as_view(), name='change-request-reject'),
     path('', include(router.urls)),
 ]

@@ -141,7 +141,10 @@ class CategoryChangeRequest(models.Model):
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    category = models.ForeignKey(Category, on_delete=models.CASCADE, related_name='change_requests')
+    category = models.ForeignKey(
+        Category, on_delete=models.SET_NULL, null=True, blank=True, related_name='change_requests'
+    )
+    category_name_snapshot = models.CharField(max_length=120, blank=True, default='')
     requested_by = models.ForeignKey(
         'users.User', on_delete=models.CASCADE, related_name='category_change_requests'
     )
@@ -161,8 +164,14 @@ class CategoryChangeRequest(models.Model):
         db_table = 'category_change_requests'
         ordering = ['-created_at']
 
+    def save(self, *args, **kwargs):
+        if self.category and not self.category_name_snapshot:
+            self.category_name_snapshot = self.category.name
+        super().save(*args, **kwargs)
+
     def __str__(self):
-        return f"{self.change_type} request for {self.category.name} by {self.requested_by}"
+        cat_name = self.category.name if self.category else (self.category_name_snapshot or 'Deleted category')
+        return f"{self.change_type} request for {cat_name} by {self.requested_by}"
 
 
 class Product(models.Model):

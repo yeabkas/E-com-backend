@@ -3,6 +3,7 @@ import uuid
 from decimal import Decimal as DDecimal
 import django_filters
 from django.core.cache import cache
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -21,7 +22,7 @@ from .serializers import (
     ProductListSerializer, ProductDetailSerializer,
     ProductAdminSerializer, InventoryAdminSerializer, ProductImageSerializer,
     RestockSubscriptionSerializer, SellerInfoSerializer,
-    build_category_tree_context, validate_category_parent,
+    build_category_tree_context, validate_category_parent, validate_unique_category_name,
 )
 from .signals import revalidate_frontend
 from apps.users.models import User
@@ -54,8 +55,41 @@ def _extract_category_image_update(request):
     return True, data_uri
 
 
-def _resolve_parent_or_error(parent_id, instance=None):
-    """Look up parent UUID and run cycle/status/max-depth validation."""
+def _parse_bool(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        cleaned = val.strip().lower()
+        if cleaned in ('true', '1', 'yes', 'on'):
+            return True
+        if cleaned in ('false', '0', 'no', 'off'):
+            return False
+    return bool(val)
+
+
+def _extract_validation_message(exc, preferred_key=None):
+    detail = getattr(exc, 'message_dict', None) or getattr(exc, 'detail', exc)
+    if isinstance(detail, dict):
+        if preferred_key and preferred_key in detail:
+            val = detail[preferred_key]
+        else:
+            val = next(iter(detail.values()), 'Validation failed.')
+        return str(val[0] if isinstance(val, list) else val)
+    if isinstance(detail, list):
+        return str(detail[0])
+    return str(detail)
+
+
+def _validate_unique_name_or_error(name, parent, exclude_id=None):
+    try:
+        validate_unique_category_name(name, parent, exclude_id=exclude_id)
+    except DRFValidationError as exc:
+        return Response({'error': _extract_validation_message(exc, 'name')}, status=status.HTTP_400_BAD_REQUEST)
+    return None
+
+
+def _resolve_parent_or_error(parent_id, instance=None, user=None):
+    """Look up parent UUID and run cycle/status/ownership/max-depth validation."""
     if parent_id in (None, ''):
         return None, None
     try:
@@ -63,11 +97,9 @@ def _resolve_parent_or_error(parent_id, instance=None):
     except (Category.DoesNotExist, ValueError, TypeError):
         return None, Response({'error': 'Parent category not found.'}, status=status.HTTP_400_BAD_REQUEST)
     try:
-        validate_category_parent(instance, parent)
+        validate_category_parent(instance, parent, user=user)
     except DRFValidationError as exc:
-        detail = exc.detail.get('parent') if isinstance(exc.detail, dict) else exc.detail
-        msg = str(detail[0] if isinstance(detail, list) else detail)
-        return None, Response({'error': msg}, status=status.HTTP_400_BAD_REQUEST)
+        return None, Response({'error': _extract_validation_message(exc, 'parent')}, status=status.HTTP_400_BAD_REQUEST)
     return parent, None
 
 
@@ -77,12 +109,12 @@ def _create_category_respecting_role(request):
     if not name:
         return Response({'error': 'Category name is required.'}, status=status.HTTP_400_BAD_REQUEST)
 
-    parent, err_resp = _resolve_parent_or_error(request.data.get('parent'))
+    user = request.user
+    is_admin = getattr(user, 'role', None) == 'ADMIN'
+    parent, err_resp = _resolve_parent_or_error(request.data.get('parent'), user=user)
     if err_resp is not None:
         return err_resp
 
-    user = request.user
-    is_admin = getattr(user, 'role', None) == 'ADMIN'
     description = (request.data.get('description') or '').strip()
     icon = (request.data.get('icon') or '').strip()[:50]
 
@@ -95,7 +127,7 @@ def _create_category_respecting_role(request):
         display_order = max(0, int(request.data.get('display_order', 0) or 0)) if is_admin else 0
     except (TypeError, ValueError):
         display_order = 0
-    is_featured = bool(request.data.get('is_featured', False)) if is_admin else False
+    is_featured = _parse_bool(request.data.get('is_featured', False)) if is_admin else False
 
     slug_override = ''
     if is_admin and request.data.get('slug'):
@@ -119,24 +151,43 @@ def _create_category_respecting_role(request):
             existing.save()
             if is_admin:
                 _invalidate_category_caches()
-            return Response(CategorySerializer(existing).data, status=status.HTTP_200_OK)
+                return Response(CategorySerializer(existing).data, status=status.HTTP_200_OK)
+            return Response(
+                {
+                    **CategorySerializer(existing).data,
+                    'message': 'Category resubmitted for admin approval.',
+                },
+                status=status.HTTP_200_OK,
+            )
 
         if not existing.is_active:
             if not is_admin:
                 return Response(
-                    {'error': 'A disabled category with this name already exists. Contact an administrator.'},
+                    {'error': 'A disabled category with this name already exists at this level. Contact an administrator.'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             existing.is_active = True
             existing.approval_status = 'APPROVED'
+            existing.rejection_reason = ''
             existing.save()
             _invalidate_category_caches()
             return Response(CategorySerializer(existing).data, status=status.HTTP_200_OK)
 
-        if is_admin or existing.approval_status == 'APPROVED' or existing.owner_id == user.id:
-            return Response(CategorySerializer(existing).data, status=status.HTTP_200_OK)
+        scope_label = f'under "{parent.name}"' if parent else 'at the top level'
+        if existing.approval_status == 'APPROVED':
+            return Response(
+                {'error': f'An approved category named "{existing.name}" already exists {scope_label}.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if existing.approval_status == 'PENDING':
+            msg = (
+                f'You already submitted "{existing.name}" {scope_label} and it is awaiting admin approval.'
+                if existing.owner_id == user.id
+                else f'A pending category named "{existing.name}" is already under review {scope_label}.'
+            )
+            return Response({'error': msg}, status=status.HTTP_400_BAD_REQUEST)
         return Response(
-            {'error': 'A pending category with this name is already under review.'},
+            {'error': f'A category named "{existing.name}" already exists {scope_label}. Choose a different name.'},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
@@ -455,6 +506,8 @@ def _resolve_csv_category_path(cat_path_str, user):
                 existing.save(update_fields=['is_active', 'updated_at'])
             if existing.approval_status == 'REJECTED':
                 raise ValueError(f'Category "{seg}" was rejected and cannot be used.')
+            if not is_admin and existing.approval_status == 'PENDING' and existing.owner_id != user.id:
+                raise ValueError(f'Category "{seg}" is pending approval under another seller.')
             parent = existing
         else:
             parent = Category.objects.create(
@@ -853,30 +906,48 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
 
         # Seller editing their own non-approved (PENDING or REJECTED) category updates & resubmits directly
         if category.owner_id == user.id and category.approval_status in ('PENDING', 'REJECTED'):
+            new_parent = category.parent
             if 'parent' in request.data:
-                parent_obj, err_resp = _resolve_parent_or_error(request.data.get('parent'), instance=category)
+                new_parent, err_resp = _resolve_parent_or_error(
+                    request.data.get('parent'), instance=category, user=user
+                )
                 if err_resp is not None:
                     return err_resp
-                category.parent = parent_obj
+
+            new_name = category.name
             if 'name' in request.data:
-                name = (request.data.get('name') or '').strip()
-                if not name:
+                new_name = (request.data.get('name') or '').strip()
+                if not new_name:
                     return Response({'error': 'Category name is required.'}, status=status.HTTP_400_BAD_REQUEST)
-                category.name = name
+
+            err_resp = _validate_unique_name_or_error(new_name, new_parent, exclude_id=category.id)
+            if err_resp is not None:
+                return err_resp
+
+            name_changed = new_name != category.name
+            category.parent = new_parent
+            category.name = new_name
+            if name_changed and not category.products.exists():
+                category.slug = ''
             if 'description' in request.data:
                 category.description = (request.data.get('description') or '').strip()
             if 'icon' in request.data:
                 category.icon = (request.data.get('icon') or '').strip()[:50]
             if 'is_active' in request.data:
-                category.is_active = bool(request.data.get('is_active'))
+                category.is_active = _parse_bool(request.data.get('is_active'))
             try:
                 img_provided, img_data = _extract_category_image_update(request)
                 if img_provided:
                     category.image_data = img_data
             except Exception:
                 return Response({'error': 'Invalid category image format.'}, status=status.HTTP_400_BAD_REQUEST)
+
             category.approval_status = 'PENDING'
             category.rejection_reason = ''
+            try:
+                category.full_clean(exclude=['slug'] if not category.slug else None)
+            except DjangoValidationError as exc:
+                return Response({'error': _extract_validation_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
             category.save()
             return Response(
                 {
@@ -886,22 +957,78 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_200_OK,
             )
 
-        # Seller proposing edits to an APPROVED category creates a CategoryChangeRequest
+        if category.approval_status != 'APPROVED':
+            return Response(
+                {'error': 'Only approved categories can receive change requests.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Seller proposing edits to an APPROVED category creates a diff-only CategoryChangeRequest
         proposed = {}
+        target_parent = category.parent
         if 'parent' in request.data:
-            parent_obj, err_resp = _resolve_parent_or_error(request.data.get('parent'), instance=category)
+            parent_obj, err_resp = _resolve_parent_or_error(
+                request.data.get('parent'), instance=category, user=user
+            )
             if err_resp is not None:
                 return err_resp
-            proposed['parent'] = str(parent_obj.id) if parent_obj else None
-        for field in ('name', 'description', 'icon', 'is_active'):
-            if field in request.data:
-                proposed[field] = request.data[field]
+            if parent_obj is not None and parent_obj.approval_status != 'APPROVED':
+                return Response(
+                    {'error': 'An approved category cannot be moved under a pending parent category.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            new_parent_id = str(parent_obj.id) if parent_obj else None
+            cur_parent_id = str(category.parent_id) if category.parent_id else None
+            if new_parent_id != cur_parent_id:
+                proposed['parent'] = new_parent_id
+                target_parent = parent_obj
+
+        target_name = category.name
+        if 'name' in request.data:
+            new_name = (request.data.get('name') or '').strip()
+            if not new_name:
+                return Response({'error': 'Category name is required.'}, status=status.HTTP_400_BAD_REQUEST)
+            if new_name != category.name:
+                proposed['name'] = new_name
+                target_name = new_name
+
+        if 'parent' in proposed or 'name' in proposed:
+            err_resp = _validate_unique_name_or_error(target_name, target_parent, exclude_id=category.id)
+            if err_resp is not None:
+                return err_resp
+
+        if 'description' in request.data:
+            new_desc = (request.data.get('description') or '').strip()
+            if new_desc != (category.description or '').strip():
+                proposed['description'] = new_desc
+
+        if 'icon' in request.data:
+            new_icon = (request.data.get('icon') or '').strip()[:50]
+            if new_icon != (category.icon or '').strip():
+                proposed['icon'] = new_icon
+
+        if 'is_active' in request.data:
+            new_active = _parse_bool(request.data.get('is_active'))
+            if new_active != bool(category.is_active):
+                proposed['is_active'] = new_active
 
         if not proposed:
-            return Response({'error': 'No changes proposed.'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(
+                {'error': 'No changes proposed compared to the current category.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if CategoryChangeRequest.objects.filter(
+            category=category, requested_by=user, change_type='EDIT', status='PENDING'
+        ).exists():
+            return Response(
+                {'error': 'You already have a pending edit request for this category. Wait for admin review first.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         change_req = CategoryChangeRequest.objects.create(
             category=category,
+            category_name_snapshot=category.name,
             requested_by=user,
             change_type='EDIT',
             proposed_changes=proposed,
@@ -912,6 +1039,7 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
         }, status=status.HTTP_202_ACCEPTED)
 
     def partial_update(self, request, *args, **kwargs):
+        kwargs['partial'] = True
         return self.update(request, *args, **kwargs)
 
     def destroy(self, request, *args, **kwargs):
@@ -944,9 +1072,18 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
             _invalidate_category_caches()
             return Response(status=status.HTTP_204_NO_CONTENT)
 
+        if CategoryChangeRequest.objects.filter(
+            category=category, change_type='DELETE', status='PENDING'
+        ).exists():
+            return Response(
+                {'error': 'A delete request for this category is already pending admin review.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         # Seller deleting an APPROVED category creates a delete change request
         change_req = CategoryChangeRequest.objects.create(
             category=category,
+            category_name_snapshot=category.name,
             requested_by=user,
             change_type='DELETE',
         )
@@ -1030,28 +1167,115 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
         )
 
 
-class CategoryApprovalView(APIView):
-    """Admin-only: approve or reject a pending category creation."""
+class _AdminOnlyCategoryActionMixin(APIView):
+    """Shared admin guard for category & change-request moderation views."""
     permission_classes = [IsAdminOrSeller]
 
     def _require_admin(self, request):
         user = getattr(request, 'user', None)
-        if not user or not user.is_authenticated or getattr(user, 'role', None) != 'ADMIN':
-            return False
-        return True
+        return bool(user and user.is_authenticated and getattr(user, 'role', None) == 'ADMIN')
+
+
+def _reject_category_instance(request, pk):
+    try:
+        category = Category.objects.get(id=pk)
+    except Category.DoesNotExist:
+        return Response({'error': 'Category not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    descendant_ids = category.get_descendant_ids()
+    if descendant_ids and Category.objects.filter(
+        id__in=descendant_ids, approval_status='APPROVED', is_active=True
+    ).exists():
+        return Response(
+            {'error': 'Cannot reject a category that has active approved subcategories. Reassign or deactivate them first.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    reason = (request.data.get('reason') or '').strip()
+    with transaction.atomic():
+        category.approval_status = 'REJECTED'
+        category.rejection_reason = reason
+        category.save()
+
+        if descendant_ids:
+            child_reason = (
+                f'Parent category "{category.name}" was rejected: {reason}'
+                if reason
+                else f'Parent category "{category.name}" was rejected.'
+            )
+            Category.objects.filter(id__in=descendant_ids, approval_status='PENDING').update(
+                approval_status='REJECTED',
+                rejection_reason=child_reason,
+            )
+
+        affected_ids = {category.id} | descendant_ids
+        CategoryChangeRequest.objects.filter(category_id__in=affected_ids, status='PENDING').update(
+            status='REJECTED',
+            rejection_reason=reason or 'Category was rejected.',
+            reviewed_by=request.user,
+            reviewed_at=timezone.now(),
+        )
+
+    _invalidate_category_caches()
+    return Response(CategorySerializer(category).data, status=status.HTTP_200_OK)
+
+
+class CategoryApprovalView(_AdminOnlyCategoryActionMixin):
+    """Admin-only: approve or reject a pending category creation."""
 
     def post(self, request, pk):
-        """Approve a pending category."""
+        """Approve a pending category (optionally approving pending ancestor chain)."""
         if not self._require_admin(request):
             return Response({'error': 'Only administrators can approve categories.'}, status=status.HTTP_403_FORBIDDEN)
         try:
-            category = Category.objects.get(id=pk)
+            category = Category.objects.select_related('parent').get(id=pk)
         except Category.DoesNotExist:
             return Response({'error': 'Category not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        category.approval_status = 'APPROVED'
-        category.rejection_reason = ''
-        category.save()
+        ancestors = category.get_ancestors(include_self=False)
+        for anc in ancestors:
+            if anc.approval_status == 'REJECTED':
+                return Response(
+                    {'error': f'Cannot approve "{category.name}" while parent/ancestor "{anc.name}" is rejected.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not anc.is_active:
+                return Response(
+                    {'error': f'Cannot approve "{category.name}" while ancestor "{anc.name}" is inactive.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        pending_ancestors = [anc for anc in ancestors if anc.approval_status == 'PENDING']
+        approve_ancestors = _parse_bool(request.data.get('approve_ancestors', False))
+        if pending_ancestors and not approve_ancestors:
+            return Response(
+                {
+                    'error': f'Parent category "{pending_ancestors[-1].name}" must be approved first.',
+                    'code': 'pending_parent',
+                    'pending_ancestor_ids': [str(a.id) for a in pending_ancestors],
+                    'pending_ancestor_names': [a.name for a in pending_ancestors],
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        err_resp = _validate_unique_name_or_error(category.name, category.parent, exclude_id=category.id)
+        if err_resp is not None:
+            return err_resp
+
+        with transaction.atomic():
+            if approve_ancestors:
+                for anc in pending_ancestors:
+                    anc_err = _validate_unique_name_or_error(anc.name, anc.parent, exclude_id=anc.id)
+                    if anc_err is not None:
+                        return anc_err
+                    anc.approval_status = 'APPROVED'
+                    anc.rejection_reason = ''
+                    anc.save()
+
+            category.approval_status = 'APPROVED'
+            category.rejection_reason = ''
+            category.save()
+
         _invalidate_category_caches()
         return Response(CategorySerializer(category).data, status=status.HTTP_200_OK)
 
@@ -1059,17 +1283,21 @@ class CategoryApprovalView(APIView):
         """Reject a pending category with optional reason."""
         if not self._require_admin(request):
             return Response({'error': 'Only administrators can reject categories.'}, status=status.HTTP_403_FORBIDDEN)
-        try:
-            category = Category.objects.get(id=pk)
-        except Category.DoesNotExist:
-            return Response({'error': 'Category not found.'}, status=status.HTTP_404_NOT_FOUND)
+        return _reject_category_instance(request, pk)
 
-        reason = (request.data.get('reason') or '').strip()
-        category.approval_status = 'REJECTED'
-        category.rejection_reason = reason
-        category.save()
-        _invalidate_category_caches()
-        return Response(CategorySerializer(category).data, status=status.HTTP_200_OK)
+
+class CategoryRejectView(_AdminOnlyCategoryActionMixin):
+    """Admin-only: POST endpoint to reject a category with a reason cleanly without DELETE body ambiguity."""
+
+    def post(self, request, pk):
+        if not self._require_admin(request):
+            return Response({'error': 'Only administrators can reject categories.'}, status=status.HTTP_403_FORBIDDEN)
+        return _reject_category_instance(request, pk)
+
+
+def _change_request_serializer_context():
+    lookup = {str(cid): cname for cid, cname in Category.objects.values_list('id', 'name')}
+    return {'cat_name_lookup': lookup}
 
 
 class ChangeRequestListView(generics.ListAPIView):
@@ -1077,6 +1305,11 @@ class ChangeRequestListView(generics.ListAPIView):
     serializer_class = CategoryChangeRequestSerializer
     permission_classes = [IsAdminOrSeller]
     pagination_class = None
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        ctx.update(_change_request_serializer_context())
+        return ctx
 
     def get_queryset(self):
         user = self.request.user
@@ -1089,18 +1322,34 @@ class ChangeRequestListView(generics.ListAPIView):
         return qs
 
 
-class ChangeRequestApprovalView(APIView):
-    """Admin-only: approve or reject a category change request (edit/delete)."""
-    permission_classes = [IsAdminOrSeller]
+def _reject_change_request_instance(request, pk):
+    try:
+        cr = CategoryChangeRequest.objects.select_related('category').get(id=pk)
+    except CategoryChangeRequest.DoesNotExist:
+        return Response({'error': 'Change request not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-    def _require_admin(self, request):
-        user = getattr(request, 'user', None)
-        if not user or not user.is_authenticated or getattr(user, 'role', None) != 'ADMIN':
-            return False
-        return True
+    if cr.status != 'PENDING':
+        return Response({'error': 'This change request has already been reviewed.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    reason = (request.data.get('reason') or '').strip()
+    if cr.category and not cr.category_name_snapshot:
+        cr.category_name_snapshot = cr.category.name
+    cr.status = 'REJECTED'
+    cr.rejection_reason = reason
+    cr.reviewed_by = request.user
+    cr.reviewed_at = timezone.now()
+    cr.save()
+    return Response(
+        CategoryChangeRequestSerializer(cr, context=_change_request_serializer_context()).data,
+        status=status.HTTP_200_OK,
+    )
+
+
+class ChangeRequestApprovalView(_AdminOnlyCategoryActionMixin):
+    """Admin-only: approve or reject a category change request (edit/delete)."""
 
     def post(self, request, pk):
-        """Approve a change request — apply the proposed changes safely."""
+        """Approve a change request — validate & apply the proposed changes safely."""
         if not self._require_admin(request):
             return Response({'error': 'Only administrators can approve change requests.'}, status=status.HTTP_403_FORBIDDEN)
         try:
@@ -1111,57 +1360,125 @@ class ChangeRequestApprovalView(APIView):
         if cr.status != 'PENDING':
             return Response({'error': 'This change request has already been reviewed.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        if cr.category is None:
+            return Response({'error': 'Target category no longer exists.'}, status=status.HTTP_400_BAD_REQUEST)
+
         if cr.change_type == 'EDIT':
-            if 'parent' in cr.proposed_changes:
+            if cr.category.approval_status != 'APPROVED':
+                return Response(
+                    {'error': 'Edit change requests can only be applied to approved categories.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            proposed = cr.proposed_changes or {}
+            target_parent = cr.category.parent
+            if 'parent' in proposed:
                 parent_obj, err_resp = _resolve_parent_or_error(
-                    cr.proposed_changes.get('parent'), instance=cr.category
+                    proposed.get('parent'), instance=cr.category
                 )
                 if err_resp is not None:
                     return err_resp
-                cr.category.parent = parent_obj
-            for key, val in cr.proposed_changes.items():
-                if key in ('name', 'is_active', 'description', 'icon'):
-                    setattr(cr.category, key, val)
-            cr.category.save()
-        elif cr.change_type == 'DELETE':
-            category = cr.category
-            if category.products.exists() or category.subcategories.exists():
-                category.is_active = False
-                category.save()
+                if parent_obj is not None and parent_obj.approval_status != 'APPROVED':
+                    return Response(
+                        {'error': 'Cannot move an approved category under an unapproved parent.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                target_parent = parent_obj
+
+            target_name = cr.category.name
+            if 'name' in proposed:
+                candidate = (proposed.get('name') or '').strip()
+                if not candidate:
+                    return Response({'error': 'Proposed category name cannot be empty.'}, status=status.HTTP_400_BAD_REQUEST)
+                target_name = candidate
+
+            err_resp = _validate_unique_name_or_error(target_name, target_parent, exclude_id=cr.category.id)
+            if err_resp is not None:
+                return err_resp
+
+            with transaction.atomic():
+                cr.category.parent = target_parent
+                cr.category.name = target_name
+                if 'description' in proposed:
+                    cr.category.description = (proposed.get('description') or '').strip()
+                if 'icon' in proposed:
+                    cr.category.icon = (proposed.get('icon') or '').strip()[:50]
+                if 'is_active' in proposed:
+                    cr.category.is_active = _parse_bool(proposed.get('is_active'))
+                try:
+                    cr.category.full_clean()
+                except DjangoValidationError as exc:
+                    return Response({'error': _extract_validation_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
+                cr.category.save()
+                cr.category_name_snapshot = cr.category.name
                 cr.status = 'APPROVED'
                 cr.reviewed_by = request.user
                 cr.reviewed_at = timezone.now()
                 cr.save()
-                _invalidate_category_caches()
-                return Response(CategoryChangeRequestSerializer(cr).data, status=status.HTTP_200_OK)
-            else:
-                category.delete()
-                _invalidate_category_caches()
-                return Response({'status': 'approved', 'detail': 'Category deleted successfully.'}, status=status.HTTP_200_OK)
 
-        cr.status = 'APPROVED'
-        cr.reviewed_by = request.user
-        cr.reviewed_at = timezone.now()
-        cr.save()
-        _invalidate_category_caches()
-        return Response(CategoryChangeRequestSerializer(cr).data, status=status.HTTP_200_OK)
+            _invalidate_category_caches()
+            return Response(
+                CategoryChangeRequestSerializer(cr, context=_change_request_serializer_context()).data,
+                status=status.HTTP_200_OK,
+            )
+
+        if cr.change_type == 'DELETE':
+            category = cr.category
+            with transaction.atomic():
+                cr.category_name_snapshot = category.name
+                cr.status = 'APPROVED'
+                cr.reviewed_by = request.user
+                cr.reviewed_at = timezone.now()
+                cr.save()
+
+                if category.products.exists() or category.subcategories.exists():
+                    category.is_active = False
+                    category.save()
+                    CategoryChangeRequest.objects.filter(
+                        category=category, status='PENDING', change_type='DELETE'
+                    ).exclude(id=cr.id).update(
+                        status='REJECTED',
+                        rejection_reason='Category was already deactivated by an earlier delete request.',
+                        reviewed_by=request.user,
+                        reviewed_at=timezone.now(),
+                    )
+                    ctx = _change_request_serializer_context()
+                    resp_data = CategoryChangeRequestSerializer(cr, context=ctx).data
+                else:
+                    CategoryChangeRequest.objects.filter(
+                        category=category, status='PENDING'
+                    ).exclude(id=cr.id).update(
+                        category_name_snapshot=category.name,
+                        status='REJECTED',
+                        rejection_reason='Target category was deleted.',
+                        reviewed_by=request.user,
+                        reviewed_at=timezone.now(),
+                    )
+                    ctx = _change_request_serializer_context()
+                    resp_data = CategoryChangeRequestSerializer(cr, context=ctx).data
+                    category.delete()
+                    resp_data = {
+                        **resp_data,
+                        'status': 'approved',
+                        'approval_status': 'APPROVED',
+                        'detail': 'Category deleted successfully.',
+                    }
+
+            _invalidate_category_caches()
+            return Response(resp_data, status=status.HTTP_200_OK)
+
+        return Response({'error': 'Unsupported change request type.'}, status=status.HTTP_400_BAD_REQUEST)
 
     def delete(self, request, pk):
         """Reject a change request with optional reason."""
         if not self._require_admin(request):
             return Response({'error': 'Only administrators can reject change requests.'}, status=status.HTTP_403_FORBIDDEN)
-        try:
-            cr = CategoryChangeRequest.objects.get(id=pk)
-        except CategoryChangeRequest.DoesNotExist:
-            return Response({'error': 'Change request not found.'}, status=status.HTTP_404_NOT_FOUND)
+        return _reject_change_request_instance(request, pk)
 
-        if cr.status != 'PENDING':
-            return Response({'error': 'This change request has already been reviewed.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        reason = (request.data.get('reason') or '').strip()
-        cr.status = 'REJECTED'
-        cr.rejection_reason = reason
-        cr.reviewed_by = request.user
-        cr.reviewed_at = timezone.now()
-        cr.save()
-        return Response(CategoryChangeRequestSerializer(cr).data, status=status.HTTP_200_OK)
+class ChangeRequestRejectView(_AdminOnlyCategoryActionMixin):
+    """Admin-only: POST endpoint to reject a change request with a reason cleanly."""
+
+    def post(self, request, pk):
+        if not self._require_admin(request):
+            return Response({'error': 'Only administrators can reject change requests.'}, status=status.HTTP_403_FORBIDDEN)
+        return _reject_change_request_instance(request, pk)

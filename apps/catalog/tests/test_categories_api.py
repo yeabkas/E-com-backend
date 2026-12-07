@@ -407,3 +407,161 @@ class TestCategoryImprovements:
         assert p1.category_id == c2.id
         assert p2.category_id == c2.id
         assert c1.is_active is False
+
+    def test_reject_category_via_post_cascades_pending_children(self):
+        self.client.force_authenticate(user=self.seller)
+        parent_resp = self.client.post(reverse('admin-category-list'), {'name': 'Mod Parent'}, format='json')
+        parent_id = parent_resp.data['id']
+        child_resp = self.client.post(
+            reverse('admin-category-list'),
+            {'name': 'Mod Child', 'parent': parent_id},
+            format='json',
+        )
+        child_id = child_resp.data['id']
+
+        self.client.force_authenticate(user=self.admin)
+        reject_resp = self.client.post(
+            reverse('category-reject', kwargs={'pk': parent_id}),
+            {'reason': 'Duplicate department'},
+            format='json',
+        )
+        assert reject_resp.status_code == status.HTTP_200_OK
+        parent = Category.objects.get(id=parent_id)
+        child = Category.objects.get(id=child_id)
+        assert parent.approval_status == 'REJECTED'
+        assert parent.rejection_reason == 'Duplicate department'
+        assert child.approval_status == 'REJECTED'
+        assert 'Mod Parent' in child.rejection_reason
+
+        # Cannot approve child while parent is rejected
+        bad_app = self.client.post(reverse('category-approve', kwargs={'pk': child_id}), {}, format='json')
+        assert bad_app.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_approve_child_requires_approved_parent_unless_approve_ancestors(self):
+        self.client.force_authenticate(user=self.seller)
+        p = self.client.post(reverse('admin-category-list'), {'name': 'Crafts'}, format='json').data
+        c = self.client.post(reverse('admin-category-list'), {'name': 'Pottery', 'parent': p['id']}, format='json').data
+
+        self.client.force_authenticate(user=self.admin)
+        first_try = self.client.post(reverse('category-approve', kwargs={'pk': c['id']}), {}, format='json')
+        assert first_try.status_code == status.HTTP_400_BAD_REQUEST
+        assert first_try.data['code'] == 'pending_parent'
+        assert first_try.data['pending_ancestor_ids'] == [p['id']]
+
+        combo_try = self.client.post(
+            reverse('category-approve', kwargs={'pk': c['id']}),
+            {'approve_ancestors': True},
+            format='json',
+        )
+        assert combo_try.status_code == status.HTTP_200_OK
+        assert Category.objects.get(id=p['id']).approval_status == 'APPROVED'
+        assert Category.objects.get(id=c['id']).approval_status == 'APPROVED'
+
+    def test_duplicate_sibling_names_and_other_seller_pending_parent_blocked(self):
+        CategoryFactory(name='Electronics', slug='electronics-dup', approval_status='APPROVED')
+        self.client.force_authenticate(user=self.seller)
+
+        dup_approved = self.client.post(reverse('admin-category-list'), {'name': 'electronics'}, format='json')
+        assert dup_approved.status_code == status.HTTP_400_BAD_REQUEST
+
+        pending_a = self.client.post(reverse('admin-category-list'), {'name': 'Unique Niche'}, format='json')
+        assert pending_a.status_code == status.HTTP_201_CREATED
+
+        dup_pending = self.client.post(reverse('admin-category-list'), {'name': 'unique niche'}, format='json')
+        assert dup_pending.status_code == status.HTTP_400_BAD_REQUEST
+
+        # Other seller cannot nest under seller A's pending category
+        self.client.force_authenticate(user=self.other_seller)
+        cross_child = self.client.post(
+            reverse('admin-category-list'),
+            {'name': 'Hijack Child', 'parent': pending_a.data['id']},
+            format='json',
+        )
+        assert cross_child.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_change_request_diff_only_conflict_guard_and_delete_history_preserved(self):
+        existing_elec = CategoryFactory(name='Electronics', slug='elec-cr', approval_status='APPROVED')
+        shared = CategoryFactory(name='Wearables', slug='wearables-cr', approval_status='APPROVED', description='Watches')
+
+        self.client.force_authenticate(user=self.seller)
+        # No-op edit rejected
+        noop = self.client.patch(
+            reverse('admin-category-detail', kwargs={'pk': shared.id}),
+            {'name': 'Wearables', 'description': 'Watches', 'is_active': True},
+            format='json',
+        )
+        assert noop.status_code == status.HTTP_400_BAD_REQUEST
+
+        # Conflicting rename rejected at submission
+        conflict = self.client.patch(
+            reverse('admin-category-detail', kwargs={'pk': shared.id}),
+            {'name': 'Electronics'},
+            format='json',
+        )
+        assert conflict.status_code == status.HTTP_400_BAD_REQUEST
+
+        # Real diff stores only changed field(s)
+        valid_edit = self.client.patch(
+            reverse('admin-category-detail', kwargs={'pk': shared.id}),
+            {'name': 'Smart Wearables', 'description': 'Watches', 'is_active': True},
+            format='json',
+        )
+        assert valid_edit.status_code == status.HTTP_202_ACCEPTED
+        cr = CategoryChangeRequest.objects.get(id=valid_edit.data['change_request_id'])
+        assert cr.proposed_changes == {'name': 'Smart Wearables'}
+
+        # Duplicate pending edit rejected
+        dup_edit = self.client.patch(
+            reverse('admin-category-detail', kwargs={'pk': shared.id}),
+            {'name': 'Wearables v2'},
+            format='json',
+        )
+        assert dup_edit.status_code == status.HTTP_400_BAD_REQUEST
+
+        # Reject CR via POST /reject/
+        self.client.force_authenticate(user=self.admin)
+        rej_cr = self.client.post(
+            reverse('change-request-reject', kwargs={'pk': cr.id}),
+            {'reason': 'Keep concise'},
+            format='json',
+        )
+        assert rej_cr.status_code == status.HTTP_200_OK
+        cr.refresh_from_db()
+        assert cr.status == 'REJECTED'
+        assert cr.rejection_reason == 'Keep concise'
+
+        # Request delete and verify history survives after category deleted
+        self.client.force_authenticate(user=self.seller)
+        del_req = self.client.delete(reverse('admin-category-detail', kwargs={'pk': shared.id}))
+        assert del_req.status_code == status.HTTP_202_ACCEPTED
+        dup_del = self.client.delete(reverse('admin-category-detail', kwargs={'pk': shared.id}))
+        assert dup_del.status_code == status.HTTP_400_BAD_REQUEST
+
+        self.client.force_authenticate(user=self.admin)
+        app_del = self.client.post(
+            reverse('change-request-approve', kwargs={'pk': del_req.data['change_request_id']}),
+            {},
+            format='json',
+        )
+        assert app_del.status_code == status.HTTP_200_OK
+        assert app_del.data['status'] == 'approved'
+        assert not Category.objects.filter(id=shared.id).exists()
+
+        self.client.force_authenticate(user=self.seller)
+        history = self.client.get(reverse('change-request-list')).data
+        del_hist = next((h for h in history if h['id'] == del_req.data['change_request_id']), None)
+        assert del_hist is not None
+        assert del_hist['status'] == 'APPROVED'
+        assert del_hist['category_name'] == 'Wearables'
+
+    def test_admin_partial_patch_on_category(self):
+        cat = CategoryFactory(name='Books', slug='books-patch', is_featured=False)
+        self.client.force_authenticate(user=self.admin)
+        resp = self.client.patch(
+            reverse('admin-category-detail', kwargs={'pk': cat.id}),
+            {'is_featured': True},
+            format='json',
+        )
+        assert resp.status_code == status.HTTP_200_OK
+        cat.refresh_from_db()
+        assert cat.is_featured is True
