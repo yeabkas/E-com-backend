@@ -892,15 +892,49 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
         if is_admin:
             partial = kwargs.pop('partial', False)
             data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+            approve_ancestors = _parse_bool(data.pop('approve_ancestors', False))
+            if isinstance(approve_ancestors, list):
+                approve_ancestors = _parse_bool(approve_ancestors[0] if approve_ancestors else False)
             try:
                 img_provided, img_data = _extract_category_image_update(request)
                 if img_provided:
                     data['image_data'] = img_data
             except Exception:
                 return Response({'error': 'Invalid category image format.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            prev_status = category.approval_status
             serializer = self.get_serializer(category, data=data, partial=partial)
             serializer.is_valid(raise_exception=True)
-            serializer.save()
+            next_status = serializer.validated_data.get('approval_status', prev_status)
+            next_reason = (serializer.validated_data.get('rejection_reason', category.rejection_reason) or '').strip()
+
+            with transaction.atomic():
+                category = serializer.save()
+                if 'approval_status' in data and next_status != prev_status:
+                    if next_status == 'APPROVED':
+                        _, err_resp = _apply_category_approval(category, approve_ancestors=approve_ancestors)
+                        if err_resp is not None:
+                            transaction.set_rollback(True)
+                            return err_resp
+                    elif next_status == 'REJECTED':
+                        _, err_resp = _apply_category_rejection(category, reason=next_reason, reviewer=user)
+                        if err_resp is not None:
+                            transaction.set_rollback(True)
+                            return err_resp
+                    elif next_status == 'PENDING':
+                        descendant_ids = category.get_descendant_ids()
+                        if descendant_ids and Category.objects.filter(
+                            id__in=descendant_ids, approval_status='APPROVED', is_active=True
+                        ).exists():
+                            transaction.set_rollback(True)
+                            return Response(
+                                {'error': 'Cannot move a category with active approved subcategories back to pending.'},
+                                status=status.HTTP_400_BAD_REQUEST,
+                            )
+                elif category.approval_status == 'APPROVED' and category.rejection_reason:
+                    category.rejection_reason = ''
+                    category.save(update_fields=['rejection_reason', 'updated_at'])
+
             _invalidate_category_caches()
             return Response(CategorySerializer(category, context=self._serializer_context(request)).data)
 
@@ -1369,31 +1403,26 @@ class _AdminOnlyCategoryActionMixin(APIView):
         return bool(user and user.is_authenticated and getattr(user, 'role', None) == 'ADMIN')
 
 
-def _reject_category_instance(request, pk):
-    try:
-        category = Category.objects.get(id=pk)
-    except Category.DoesNotExist:
-        return Response({'error': 'Category not found.'}, status=status.HTTP_404_NOT_FOUND)
-
+def _apply_category_rejection(category, reason, reviewer):
     descendant_ids = category.get_descendant_ids()
     if descendant_ids and Category.objects.filter(
         id__in=descendant_ids, approval_status='APPROVED', is_active=True
     ).exists():
-        return Response(
+        return None, Response(
             {'error': 'Cannot reject a category that has active approved subcategories. Reassign or deactivate them first.'},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    reason = (request.data.get('reason') or '').strip()
+    cleaned_reason = (reason or '').strip()
     with transaction.atomic():
         category.approval_status = 'REJECTED'
-        category.rejection_reason = reason
+        category.rejection_reason = cleaned_reason
         category.save()
 
         if descendant_ids:
             child_reason = (
-                f'Parent category "{category.name}" was rejected: {reason}'
-                if reason
+                f'Parent category "{category.name}" was rejected: {cleaned_reason}'
+                if cleaned_reason
                 else f'Parent category "{category.name}" was rejected.'
             )
             Category.objects.filter(id__in=descendant_ids, approval_status='PENDING').update(
@@ -1404,13 +1433,75 @@ def _reject_category_instance(request, pk):
         affected_ids = {category.id} | descendant_ids
         CategoryChangeRequest.objects.filter(category_id__in=affected_ids, status='PENDING').update(
             status='REJECTED',
-            rejection_reason=reason or 'Category was rejected.',
-            reviewed_by=request.user,
+            rejection_reason=cleaned_reason or 'Category was rejected.',
+            reviewed_by=reviewer,
             reviewed_at=timezone.now(),
         )
 
+    return category, None
+
+
+def _apply_category_approval(category, approve_ancestors=False):
+    ancestors = category.get_ancestors(include_self=False)
+    for anc in ancestors:
+        if anc.approval_status == 'REJECTED':
+            return None, Response(
+                {'error': f'Cannot approve "{category.name}" while parent/ancestor "{anc.name}" is rejected.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not anc.is_active:
+            return None, Response(
+                {'error': f'Cannot approve "{category.name}" while ancestor "{anc.name}" is inactive.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+    pending_ancestors = [anc for anc in ancestors if anc.approval_status == 'PENDING']
+    if pending_ancestors and not approve_ancestors:
+        return None, Response(
+            {
+                'error': f'Parent category "{pending_ancestors[-1].name}" must be approved first.',
+                'code': 'pending_parent',
+                'pending_ancestor_ids': [str(a.id) for a in pending_ancestors],
+                'pending_ancestor_names': [a.name for a in pending_ancestors],
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    err_resp = _validate_unique_name_or_error(category.name, category.parent, exclude_id=category.id)
+    if err_resp is not None:
+        return None, err_resp
+
+    with transaction.atomic():
+        if approve_ancestors:
+            for anc in pending_ancestors:
+                anc_err = _validate_unique_name_or_error(anc.name, anc.parent, exclude_id=anc.id)
+                if anc_err is not None:
+                    transaction.set_rollback(True)
+                    return None, anc_err
+                anc.approval_status = 'APPROVED'
+                anc.rejection_reason = ''
+                anc.save()
+
+        category.approval_status = 'APPROVED'
+        category.rejection_reason = ''
+        category.save()
+
+    return category, None
+
+
+def _reject_category_instance(request, pk):
+    try:
+        category = Category.objects.get(id=pk)
+    except Category.DoesNotExist:
+        return Response({'error': 'Category not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    reason = (request.data.get('reason') or '').strip()
+    updated, err_resp = _apply_category_rejection(category, reason=reason, reviewer=request.user)
+    if err_resp is not None:
+        return err_resp
+
     _invalidate_category_caches()
-    return Response(CategorySerializer(category).data, status=status.HTTP_200_OK)
+    return Response(CategorySerializer(updated).data, status=status.HTTP_200_OK)
 
 
 class CategoryApprovalView(_AdminOnlyCategoryActionMixin):
@@ -1425,52 +1516,13 @@ class CategoryApprovalView(_AdminOnlyCategoryActionMixin):
         except Category.DoesNotExist:
             return Response({'error': 'Category not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        ancestors = category.get_ancestors(include_self=False)
-        for anc in ancestors:
-            if anc.approval_status == 'REJECTED':
-                return Response(
-                    {'error': f'Cannot approve "{category.name}" while parent/ancestor "{anc.name}" is rejected.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            if not anc.is_active:
-                return Response(
-                    {'error': f'Cannot approve "{category.name}" while ancestor "{anc.name}" is inactive.'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-        pending_ancestors = [anc for anc in ancestors if anc.approval_status == 'PENDING']
         approve_ancestors = _parse_bool(request.data.get('approve_ancestors', False))
-        if pending_ancestors and not approve_ancestors:
-            return Response(
-                {
-                    'error': f'Parent category "{pending_ancestors[-1].name}" must be approved first.',
-                    'code': 'pending_parent',
-                    'pending_ancestor_ids': [str(a.id) for a in pending_ancestors],
-                    'pending_ancestor_names': [a.name for a in pending_ancestors],
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        err_resp = _validate_unique_name_or_error(category.name, category.parent, exclude_id=category.id)
+        updated, err_resp = _apply_category_approval(category, approve_ancestors=approve_ancestors)
         if err_resp is not None:
             return err_resp
 
-        with transaction.atomic():
-            if approve_ancestors:
-                for anc in pending_ancestors:
-                    anc_err = _validate_unique_name_or_error(anc.name, anc.parent, exclude_id=anc.id)
-                    if anc_err is not None:
-                        return anc_err
-                    anc.approval_status = 'APPROVED'
-                    anc.rejection_reason = ''
-                    anc.save()
-
-            category.approval_status = 'APPROVED'
-            category.rejection_reason = ''
-            category.save()
-
         _invalidate_category_caches()
-        return Response(CategorySerializer(category).data, status=status.HTTP_200_OK)
+        return Response(CategorySerializer(updated).data, status=status.HTTP_200_OK)
 
     def delete(self, request, pk):
         """Reject a pending category with optional reason."""

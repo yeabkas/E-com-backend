@@ -654,3 +654,44 @@ class TestCategoryImprovements:
             format='json',
         )
         assert blocked.status_code == status.HTTP_403_FORBIDDEN
+
+    def test_admin_edit_patch_enforces_approval_parent_and_cascade_rules(self):
+        self.client.force_authenticate(user=self.seller)
+        p = self.client.post(reverse('admin-category-list'), {'name': 'EditModParent'}, format='json').data
+        c = self.client.post(
+            reverse('admin-category-list'),
+            {'name': 'EditModChild', 'parent': p['id']},
+            format='json',
+        ).data
+
+        self.client.force_authenticate(user=self.admin)
+        # Approving child via PATCH while parent is pending fails cleanly with pending_parent
+        blocked = self.client.patch(
+            reverse('admin-category-detail', kwargs={'pk': c['id']}),
+            {'name': 'EditModChildRenamed', 'approval_status': 'APPROVED'},
+            format='json',
+        )
+        assert blocked.status_code == status.HTTP_400_BAD_REQUEST
+        assert blocked.data['code'] == 'pending_parent'
+        # Transaction rolled back cleanly (name change didn't persist prematurely)
+        assert Category.objects.get(id=c['id']).name == 'EditModChild'
+
+        # Rejecting parent via PATCH cascades to pending child
+        rej = self.client.patch(
+            reverse('admin-category-detail', kwargs={'pk': p['id']}),
+            {'approval_status': 'REJECTED', 'rejection_reason': 'Too generic'},
+            format='json',
+        )
+        assert rej.status_code == status.HTTP_200_OK
+        assert Category.objects.get(id=c['id']).approval_status == 'REJECTED'
+
+        # Re-approve parent via PATCH and verify rejection_reason cleared
+        app_p = self.client.patch(
+            reverse('admin-category-detail', kwargs={'pk': p['id']}),
+            {'name': 'EditModParentApproved', 'approval_status': 'APPROVED'},
+            format='json',
+        )
+        assert app_p.status_code == status.HTTP_200_OK
+        p_obj = Category.objects.get(id=p['id'])
+        assert p_obj.approval_status == 'APPROVED'
+        assert p_obj.rejection_reason == ''
