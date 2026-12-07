@@ -9,6 +9,7 @@ router.register(r'admin/inventory', views.AdminInventoryViewSet, basename='admin
 
 urlpatterns = [
     path('categories/', views.CategoryListView.as_view(), name='category-list'),
+    path('categories/<slug:slug>/', views.CategoryDetailView.as_view(), name='category-detail'),
     path('sellers/', views.SellerListView.as_view(), name='seller-list'),
     path('sellers/<uuid:pk>/', views.SellerDetailView.as_view(), name='seller-detail'),
     path('products/', views.ProductListView.as_view(), name='product-list'),

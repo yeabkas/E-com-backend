@@ -152,6 +152,31 @@ class TestCsvInventoryImport:
         assert response.data['inventory_updated'] == 0
         assert 'quantity is required' in response.data['errors'][0]['error']
 
+    def test_csv_hierarchical_category_path_and_seller_pending(self):
+        from apps.catalog.models import Category
+        csv_content = (
+            'name,category,description,price,sku,quantity\n'
+            'Gaming Laptop,Electronics > Computers > Laptops,Fast CPU,1500.00,GAM-1,3\n'
+            'Too Deep,A > B > C > D,Deep,10.00,DEEP-1,1\n'
+        )
+        seller = UserFactory(role='SELLER')
+        self.client.force_authenticate(user=seller)
+        upload = SimpleUploadedFile('hier.csv', csv_content.encode(), content_type='text/csv')
+        response = self.client.post(
+            reverse('admin-product-import'), {'file': upload}, format='multipart'
+        )
+        assert response.status_code == status.HTTP_200_OK, response.data
+        assert response.data['created'] == 1
+        assert response.data['categories_created_pending'] == 2  # Computers + Laptops (Electronics existed)
+        assert len(response.data['errors']) == 1
+        assert 'maximum nesting depth' in response.data['errors'][0]['error']
+
+        laptop_cat = Category.objects.get(name='Laptops', parent__name='Computers')
+        assert laptop_cat.parent.parent_id == self.category.id
+        assert laptop_cat.approval_status == 'PENDING'
+        assert laptop_cat.owner_id == seller.id
+        assert Product.objects.get(slug='gaming-laptop').category_id == laptop_cat.id
+
 
 @pytest.mark.django_db
 class TestCatalogAdminPermissions:

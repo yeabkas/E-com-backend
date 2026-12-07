@@ -1,47 +1,193 @@
-from rest_framework import generics, permissions, filters
-from django_filters.rest_framework import DjangoFilterBackend
+import csv
+import uuid
+from decimal import Decimal as DDecimal
+import django_filters
 from django.core.cache import cache
 from django.db import transaction
-import django_filters
 from django.db.models import Q
 from django.utils import timezone
-from .models import Category, CategoryChangeRequest, Product
+from django.utils.text import slugify as _slugify
+from django_filters.rest_framework import DjangoFilterBackend
+from rest_framework import generics, permissions, filters, viewsets, status
+from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied, ValidationError as DRFValidationError
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from .models import Category, CategoryChangeRequest, Product, Inventory, ProductImage
 from .serializers import (
     CategorySerializer, CategoryChangeRequestSerializer,
     ProductListSerializer, ProductDetailSerializer,
-    RestockSubscriptionSerializer, SellerInfoSerializer
+    ProductAdminSerializer, InventoryAdminSerializer, ProductImageSerializer,
+    RestockSubscriptionSerializer, SellerInfoSerializer,
+    build_category_tree_context, validate_category_parent,
 )
+from .signals import revalidate_frontend
 from apps.users.models import User
 from apps.users.permissions import IsStoreAdmin
-from rest_framework.permissions import AllowAny
-from rest_framework.exceptions import PermissionDenied
-from rest_framework.views import APIView
-import csv
-from django.utils.text import slugify as _slugify
-from decimal import Decimal as DDecimal
+
+
+def _invalidate_category_caches():
+    cache.delete('catalog:categories:v1')
+    revalidate_frontend(['categories', 'products'])
+
+
+def _extract_category_image_update(request):
+    """
+    Inspect request for uploaded image file or image_data string.
+    Returns (provided: bool, data_uri_or_none: str | None).
+    """
+    upload = request.FILES.get('image') if hasattr(request, 'FILES') else None
+    has_data_key = 'image_data' in request.data
+    raw_data = request.data.get('image_data') if has_data_key else None
+
+    if not upload and not has_data_key:
+        return False, None
+
+    if not upload and (raw_data is None or str(raw_data).strip() == ''):
+        return True, None
+
+    from apps.users.views import process_avatar_to_data_uri
+    source = upload or raw_data
+    data_uri = process_avatar_to_data_uri(source, max_dim=400, quality=85)
+    return True, data_uri
+
+
+def _resolve_parent_or_error(parent_id, instance=None):
+    """Look up parent UUID and run cycle/status/max-depth validation."""
+    if parent_id in (None, ''):
+        return None, None
+    try:
+        parent = Category.objects.select_related('parent').get(id=parent_id)
+    except (Category.DoesNotExist, ValueError, TypeError):
+        return None, Response({'error': 'Parent category not found.'}, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        validate_category_parent(instance, parent)
+    except DRFValidationError as exc:
+        detail = exc.detail.get('parent') if isinstance(exc.detail, dict) else exc.detail
+        msg = str(detail[0] if isinstance(detail, list) else detail)
+        return None, Response({'error': msg}, status=status.HTTP_400_BAD_REQUEST)
+    return parent, None
+
+
+def _create_category_respecting_role(request):
+    """Shared category creation logic enforcing seller approval and validation."""
+    name = (request.data.get('name') or '').strip()
+    if not name:
+        return Response({'error': 'Category name is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    parent, err_resp = _resolve_parent_or_error(request.data.get('parent'))
+    if err_resp is not None:
+        return err_resp
+
+    user = request.user
+    is_admin = getattr(user, 'role', None) == 'ADMIN'
+    description = (request.data.get('description') or '').strip()
+    icon = (request.data.get('icon') or '').strip()[:50]
+
+    try:
+        img_provided, img_data = _extract_category_image_update(request)
+    except Exception:
+        return Response({'error': 'Invalid category image format.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        display_order = max(0, int(request.data.get('display_order', 0) or 0)) if is_admin else 0
+    except (TypeError, ValueError):
+        display_order = 0
+    is_featured = bool(request.data.get('is_featured', False)) if is_admin else False
+
+    slug_override = ''
+    if is_admin and request.data.get('slug'):
+        slug_override = _slugify(str(request.data.get('slug')))
+        if slug_override and Category.objects.filter(slug=slug_override).exists():
+            return Response({'error': 'A category with this slug already exists.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    existing = Category.objects.filter(name__iexact=name, parent=parent).first()
+    if existing:
+        # Rejected owner category can be cleanly resubmitted
+        if existing.approval_status == 'REJECTED' and (is_admin or existing.owner_id == user.id):
+            existing.approval_status = 'APPROVED' if is_admin else 'PENDING'
+            existing.rejection_reason = ''
+            existing.is_active = True
+            if 'description' in request.data:
+                existing.description = description
+            if 'icon' in request.data:
+                existing.icon = icon
+            if img_provided:
+                existing.image_data = img_data
+            existing.save()
+            if is_admin:
+                _invalidate_category_caches()
+            return Response(CategorySerializer(existing).data, status=status.HTTP_200_OK)
+
+        if not existing.is_active:
+            if not is_admin:
+                return Response(
+                    {'error': 'A disabled category with this name already exists. Contact an administrator.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            existing.is_active = True
+            existing.approval_status = 'APPROVED'
+            existing.save()
+            _invalidate_category_caches()
+            return Response(CategorySerializer(existing).data, status=status.HTTP_200_OK)
+
+        if is_admin or existing.approval_status == 'APPROVED' or existing.owner_id == user.id:
+            return Response(CategorySerializer(existing).data, status=status.HTTP_200_OK)
+        return Response(
+            {'error': 'A pending category with this name is already under review.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    category = Category(
+        name=name,
+        slug=slug_override,
+        parent=parent,
+        owner=None if is_admin else user,
+        approval_status='APPROVED' if is_admin else 'PENDING',
+        description=description,
+        icon=icon,
+        image_data=img_data if img_provided else None,
+        display_order=display_order,
+        is_featured=is_featured,
+    )
+    category.save()
+
+    if is_admin:
+        _invalidate_category_caches()
+        return Response(CategorySerializer(category).data, status=status.HTTP_201_CREATED)
+
+    return Response(
+        {
+            **CategorySerializer(category).data,
+            'message': 'Category submitted for admin approval.',
+        },
+        status=status.HTTP_201_CREATED,
+    )
 
 
 class CategoryListView(generics.ListCreateAPIView):
     """
     GET /api/v1/catalog/categories/
-    List active root categories with their nested subcategories.
+    List active, approved root categories with nested approved subcategories & recursive product counts.
     POST /api/v1/catalog/categories/
-    Define a new category.
+    Create a category (Admins apply immediately; Sellers create PENDING category).
     """
     serializer_class = CategorySerializer
     permission_classes = [permissions.AllowAny]
     pagination_class = None
 
     def get_queryset(self):
-        # Return only root categories (no parent) that are active AND approved
         return Category.objects.filter(parent__isnull=True, is_active=True, approval_status='APPROVED')
 
     def list(self, request, *args, **kwargs):
         cache_key = 'catalog:categories:v1'
         data = cache.get(cache_key)
         if data is None:
-            queryset = self.filter_queryset(self.get_queryset())
-            data = list(CategorySerializer(queryset, many=True).data)
+            ctx = build_category_tree_context(only_approved_and_active=True)
+            roots = ctx['cat_children_map'].get(None, [])
+            data = list(CategorySerializer(roots, many=True, context=ctx).data)
             cache.set(cache_key, data, timeout=300)
         return Response(data)
 
@@ -49,30 +195,26 @@ class CategoryListView(generics.ListCreateAPIView):
         user = getattr(request, 'user', None)
         if not user or not user.is_authenticated or getattr(user, 'role', None) not in ('ADMIN', 'SELLER'):
             return Response({'error': 'Authentication as Admin or Seller required.'}, status=status.HTTP_403_FORBIDDEN)
-        name = (request.data.get('name') or '').strip()
-        if not name:
-            return Response({'error': 'Category name is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        return _create_category_respecting_role(request)
 
-        parent_id = request.data.get('parent')
-        parent = None
-        if parent_id:
-            try:
-                parent = Category.objects.get(id=parent_id)
-            except (Category.DoesNotExist, ValueError):
-                return Response({'error': 'Parent category not found.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        existing = Category.objects.filter(name__iexact=name, parent=parent).first()
-        if existing:
-            if not existing.is_active:
-                existing.is_active = True
-                existing.save()
-            cache.delete('catalog:categories:v1')
-            return Response(CategorySerializer(existing).data, status=status.HTTP_200_OK)
+class CategoryDetailView(generics.RetrieveAPIView):
+    """
+    GET /api/v1/catalog/categories/{slug}/
+    Retrieve a single active, approved category with ancestors, subcategories, and cumulative product count.
+    """
+    serializer_class = CategorySerializer
+    permission_classes = [permissions.AllowAny]
+    lookup_field = 'slug'
 
-        category = Category(name=name, parent=parent)
-        category.save()
-        cache.delete('catalog:categories:v1')
-        return Response(CategorySerializer(category).data, status=status.HTTP_201_CREATED)
+    def get_queryset(self):
+        return Category.objects.filter(is_active=True, approval_status='APPROVED')
+
+    def retrieve(self, request, *args, **kwargs):
+        instance = self.get_object()
+        ctx = build_category_tree_context(only_approved_and_active=True)
+        serializer = self.get_serializer(instance, context={'request': request, **ctx})
+        return Response(serializer.data)
 
 
 class ProductFilter(django_filters.FilterSet):
@@ -92,7 +234,6 @@ class ProductFilter(django_filters.FilterSet):
         cat = Category.objects.filter(slug=val_str).first()
         if not cat:
             try:
-                import uuid
                 cat = Category.objects.filter(id=uuid.UUID(val_str)).first()
             except (ValueError, AttributeError):
                 pass
@@ -100,15 +241,18 @@ class ProductFilter(django_filters.FilterSet):
         if not cat:
             return queryset.filter(Q(category__slug=val_str) | Q(category__name__iexact=val_str))
 
-        # Collect this category and all its recursive descendant subcategories
+        # Collect this category and all active descendant subcategories safely (cycle-proof)
         category_ids = {cat.id}
         frontier = [cat.id]
         while frontier:
-            child_ids = list(Category.objects.filter(parent_id__in=frontier).values_list('id', flat=True))
-            if not child_ids:
+            child_ids = list(
+                Category.objects.filter(parent_id__in=frontier, is_active=True).values_list('id', flat=True)
+            )
+            next_frontier = [cid for cid in child_ids if cid not in category_ids]
+            if not next_frontier:
                 break
-            category_ids.update(child_ids)
-            frontier = child_ids
+            category_ids.update(next_frontier)
+            frontier = next_frontier
 
         return queryset.filter(category_id__in=category_ids)
 
@@ -229,7 +373,9 @@ class ProductDetailView(generics.RetrieveAPIView):
     def get_queryset(self):
         # Include inactive products if user is admin, else only active
         user = self.request.user
-        qs = Product.objects.select_related('category', 'seller').prefetch_related('images', 'variants')
+        qs = Product.objects.select_related(
+            'category', 'category__parent', 'category__parent__parent', 'seller'
+        ).prefetch_related('images', 'variants')
         if user.is_authenticated and (
             getattr(user, 'is_staff', False) or getattr(user, 'role', None) == 'ADMIN'
         ):
@@ -244,6 +390,83 @@ class RestockSubscriptionCreateView(generics.CreateAPIView):
     def perform_create(self, serializer):
         user = self.request.user if getattr(self.request, 'user', None) and self.request.user.is_authenticated else None
         serializer.save(user=user)
+
+
+def _resolve_csv_category_path(cat_path_str, user):
+    """
+    Resolve or create a hierarchical category path (e.g. 'Apparel > Men > Shoes').
+    Admins create missing segments as APPROVED; sellers create them as PENDING owned by the seller.
+    Returns (category_instance, pending_created_count).
+    """
+    is_admin = getattr(user, 'role', None) == 'ADMIN'
+    raw = (cat_path_str or '').strip()
+
+    if not raw:
+        default_cat = Category.objects.filter(is_active=True, approval_status='APPROVED').first()
+        if default_cat is None:
+            default_cat = Category.objects.filter(is_active=True).first()
+        if default_cat is None:
+            default_cat = Category.objects.create(
+                name='General',
+                owner=None if is_admin else user,
+                approval_status='APPROVED' if is_admin else 'PENDING',
+            )
+            return default_cat, (0 if is_admin else 1)
+        return default_cat, 0
+
+    segments = [seg.strip() for seg in raw.split('>') if seg.strip()]
+    if len(segments) > Category.MAX_DEPTH:
+        raise ValueError(f'Category path "{raw}" exceeds maximum nesting depth of {Category.MAX_DEPTH}.')
+
+    # Single-segment backward compatibility: match root first, then any existing active category by name
+    if len(segments) == 1:
+        seg = segments[0]
+        existing = (
+            Category.objects.filter(parent__isnull=True, name__iexact=seg).first()
+            or Category.objects.filter(name__iexact=seg, is_active=True).order_by('parent_id').first()
+        )
+        if existing:
+            if not existing.is_active:
+                if not is_admin:
+                    raise ValueError(f'Category "{seg}" is currently inactive.')
+                existing.is_active = True
+                existing.save(update_fields=['is_active', 'updated_at'])
+            if existing.approval_status == 'REJECTED':
+                raise ValueError(f'Category "{seg}" was rejected and cannot be used.')
+            return existing, 0
+
+        cat = Category.objects.create(
+            name=seg,
+            parent=None,
+            owner=None if is_admin else user,
+            approval_status='APPROVED' if is_admin else 'PENDING',
+        )
+        return cat, (0 if is_admin else 1)
+
+    parent = None
+    pending_created = 0
+    for seg in segments:
+        existing = Category.objects.filter(parent=parent, name__iexact=seg).first()
+        if existing:
+            if not existing.is_active:
+                if not is_admin:
+                    raise ValueError(f'Category "{seg}" is currently inactive.')
+                existing.is_active = True
+                existing.save(update_fields=['is_active', 'updated_at'])
+            if existing.approval_status == 'REJECTED':
+                raise ValueError(f'Category "{seg}" was rejected and cannot be used.')
+            parent = existing
+        else:
+            parent = Category.objects.create(
+                name=seg,
+                parent=parent,
+                owner=None if is_admin else user,
+                approval_status='APPROVED' if is_admin else 'PENDING',
+            )
+            if not is_admin:
+                pending_created += 1
+
+    return parent, pending_created
 
 
 class AdminProductImportView(APIView):
@@ -271,11 +494,13 @@ class AdminProductImportView(APIView):
         created = 0
         inventory_created = 0
         inventory_updated = 0
+        categories_created_pending = 0
         errors = []
         for idx, row in enumerate(reader, start=2):
             row_created = 0
             row_inventory_created = 0
             row_inventory_updated = 0
+            row_cat_pending = 0
             try:
                 with transaction.atomic():
                     product_slug = (row.get('product_slug') or row.get('slug') or '').strip()
@@ -309,15 +534,7 @@ class AdminProductImportView(APIView):
                         name = (row.get('name') or '').strip()
                         if not name:
                             raise ValueError('missing name or product_slug')
-                        cat_name = (row.get('category') or '').strip()
-                        if cat_name:
-                            cat = Category.objects.filter(is_active=True).filter(name__iexact=cat_name).first()
-                            if cat is None:
-                                cat = Category.objects.create(name=cat_name)
-                        else:
-                            cat = Category.objects.filter(is_active=True).first()
-                            if cat is None:
-                                cat = Category.objects.create(name='General')
+                        cat, row_cat_pending = _resolve_csv_category_path(row.get('category'), request.user)
                         price_raw = row.get('price') or row.get('base_price') or '0'
                         base_price = DDecimal(price_raw)
                         is_active_str = (row.get('is_active') or 'true').strip().lower()
@@ -355,20 +572,16 @@ class AdminProductImportView(APIView):
                 created += row_created
                 inventory_created += row_inventory_created
                 inventory_updated += row_inventory_updated
+                categories_created_pending += row_cat_pending
             except Exception as e:
                 errors.append({'row': idx, 'error': str(e)})
         return Response({
             'created': created,
             'inventory_created': inventory_created,
             'inventory_updated': inventory_updated,
+            'categories_created_pending': categories_created_pending,
             'errors': errors,
         })
-
-from rest_framework import viewsets, permissions, status
-from rest_framework.decorators import action
-from rest_framework.response import Response
-from .serializers import ProductAdminSerializer, InventoryAdminSerializer, ProductImageSerializer
-from .models import Inventory, ProductImage
 
 
 class IsAdminOrSeller(permissions.BasePermission):
@@ -558,16 +771,17 @@ class AdminInventoryViewSet(viewsets.ModelViewSet):
 
 class AdminCategoryViewSet(viewsets.ModelViewSet):
     """
-    CRUD API for Categories with approval workflow.
-    Admins: full immediate CRUD.
-    Sellers: create goes to PENDING; edit/delete create change requests.
+    CRUD API for Categories with approval workflow, hierarchy checks, reorder, and product reassignment.
+    Admins: full immediate CRUD + reorder + reassign.
+    Sellers: create goes to PENDING; edit/delete on PENDING/REJECTED updates draft directly;
+             edit/delete on APPROVED creates CategoryChangeRequests.
     """
     serializer_class = CategorySerializer
     pagination_class = None
     permission_classes = [IsAdminOrSeller]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
-    search_fields = ['name', 'slug']
-    ordering_fields = ['name', 'created_at']
+    search_fields = ['name', 'slug', 'description']
+    ordering_fields = ['display_order', 'name', 'created_at']
 
     def _auth_ok(self, request):
         user = getattr(request, 'user', None)
@@ -577,69 +791,42 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
             return False
         return True
 
+    def _serializer_context(self, request):
+        ctx = build_category_tree_context(only_approved_and_active=False, user=request.user)
+        return {'request': request, 'include_unapproved': True, 'scope_user': request.user, **ctx}
+
     def get_queryset(self):
-        qs = Category.objects.all().order_by('name')
+        qs = Category.objects.select_related('parent', 'owner').order_by('display_order', 'name')
         user = self.request.user
 
         # Sellers see: all approved categories + their own pending/rejected ones
         if getattr(user, 'role', None) == 'SELLER':
-            qs = qs.filter(
-                Q(approval_status='APPROVED') | Q(owner=user)
-            )
+            qs = qs.filter(Q(approval_status='APPROVED') | Q(owner=user))
 
         active_only = self.request.query_params.get('active_only')
         if active_only in ('1', 'true', 'yes'):
             qs = qs.filter(is_active=True)
 
-        # Filter by approval status if requested (for admin tab filtering)
         status_filter = self.request.query_params.get('approval_status')
         if status_filter:
             qs = qs.filter(approval_status=status_filter)
 
         return qs
 
+    def list(self, request, *args, **kwargs):
+        queryset = self.filter_queryset(self.get_queryset())
+        serializer = self.get_serializer(queryset, many=True, context=self._serializer_context(request))
+        return Response(serializer.data)
+
+    def retrieve(self, request, *args, **kwargs):
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, context=self._serializer_context(request))
+        return Response(serializer.data)
+
     def create(self, request, *args, **kwargs):
         if not self._auth_ok(request):
             return Response({'error': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
-        name = (request.data.get('name') or '').strip()
-        if not name:
-            return Response({'error': 'Category name is required.'}, status=status.HTTP_400_BAD_REQUEST)
-
-        parent_id = request.data.get('parent')
-        parent = None
-        if parent_id:
-            try:
-                parent = Category.objects.get(id=parent_id)
-            except (Category.DoesNotExist, ValueError):
-                return Response({'error': 'Parent category not found.'}, status=status.HTTP_400_BAD_REQUEST)
-
-        user = request.user
-        is_admin = getattr(user, 'role', None) == 'ADMIN'
-
-        existing = Category.objects.filter(name__iexact=name, parent=parent).first()
-        if existing:
-            if not existing.is_active:
-                existing.is_active = True
-                existing.save()
-            cache.delete('catalog:categories:v1')
-            return Response(CategorySerializer(existing).data, status=status.HTTP_200_OK)
-
-        category = Category(
-            name=name,
-            parent=parent,
-            owner=None if is_admin else user,
-            approval_status='APPROVED' if is_admin else 'PENDING',
-        )
-        category.save()
-
-        if is_admin:
-            cache.delete('catalog:categories:v1')
-            return Response(CategorySerializer(category).data, status=status.HTTP_201_CREATED)
-        else:
-            return Response({
-                **CategorySerializer(category).data,
-                'message': 'Category submitted for admin approval.',
-            }, status=status.HTTP_201_CREATED)
+        return _create_category_respecting_role(request)
 
     def update(self, request, *args, **kwargs):
         if not self._auth_ok(request):
@@ -647,17 +834,66 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
 
         user = request.user
         is_admin = getattr(user, 'role', None) == 'ADMIN'
+        category = self.get_object()
 
         if is_admin:
-            # Admin edits take effect immediately
-            response = super().update(request, *args, **kwargs)
-            cache.delete('catalog:categories:v1')
-            return response
+            partial = kwargs.pop('partial', False)
+            data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
+            try:
+                img_provided, img_data = _extract_category_image_update(request)
+                if img_provided:
+                    data['image_data'] = img_data
+            except Exception:
+                return Response({'error': 'Invalid category image format.'}, status=status.HTTP_400_BAD_REQUEST)
+            serializer = self.get_serializer(category, data=data, partial=partial)
+            serializer.is_valid(raise_exception=True)
+            serializer.save()
+            _invalidate_category_caches()
+            return Response(CategorySerializer(category, context=self._serializer_context(request)).data)
 
-        # Seller: create a change request instead of modifying directly
-        category = self.get_object()
+        # Seller editing their own non-approved (PENDING or REJECTED) category updates & resubmits directly
+        if category.owner_id == user.id and category.approval_status in ('PENDING', 'REJECTED'):
+            if 'parent' in request.data:
+                parent_obj, err_resp = _resolve_parent_or_error(request.data.get('parent'), instance=category)
+                if err_resp is not None:
+                    return err_resp
+                category.parent = parent_obj
+            if 'name' in request.data:
+                name = (request.data.get('name') or '').strip()
+                if not name:
+                    return Response({'error': 'Category name is required.'}, status=status.HTTP_400_BAD_REQUEST)
+                category.name = name
+            if 'description' in request.data:
+                category.description = (request.data.get('description') or '').strip()
+            if 'icon' in request.data:
+                category.icon = (request.data.get('icon') or '').strip()[:50]
+            if 'is_active' in request.data:
+                category.is_active = bool(request.data.get('is_active'))
+            try:
+                img_provided, img_data = _extract_category_image_update(request)
+                if img_provided:
+                    category.image_data = img_data
+            except Exception:
+                return Response({'error': 'Invalid category image format.'}, status=status.HTTP_400_BAD_REQUEST)
+            category.approval_status = 'PENDING'
+            category.rejection_reason = ''
+            category.save()
+            return Response(
+                {
+                    **CategorySerializer(category, context=self._serializer_context(request)).data,
+                    'message': 'Category updated and resubmitted for admin approval.',
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        # Seller proposing edits to an APPROVED category creates a CategoryChangeRequest
         proposed = {}
-        for field in ('name', 'parent', 'is_active'):
+        if 'parent' in request.data:
+            parent_obj, err_resp = _resolve_parent_or_error(request.data.get('parent'), instance=category)
+            if err_resp is not None:
+                return err_resp
+            proposed['parent'] = str(parent_obj.id) if parent_obj else None
+        for field in ('name', 'description', 'icon', 'is_active'):
             if field in request.data:
                 proposed[field] = request.data[field]
 
@@ -676,7 +912,6 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
         }, status=status.HTTP_202_ACCEPTED)
 
     def partial_update(self, request, *args, **kwargs):
-        # Route PATCH through the same approval logic as PUT
         return self.update(request, *args, **kwargs)
 
     def destroy(self, request, *args, **kwargs):
@@ -687,18 +922,29 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
         is_admin = getattr(user, 'role', None) == 'ADMIN'
         category = self.get_object()
 
-        if is_admin:
-            # Admin deletes take effect immediately
-            if category.products.exists():
+        # Admins, or sellers deleting their own unapproved (PENDING/REJECTED) drafts
+        can_delete_directly = is_admin or (
+            category.owner_id == user.id and category.approval_status in ('PENDING', 'REJECTED')
+        )
+        if can_delete_directly:
+            has_products = category.products.exists()
+            has_children = category.subcategories.exists()
+            if has_products or has_children:
                 category.is_active = False
                 category.save()
-                cache.delete('catalog:categories:v1')
-                return Response({'message': 'Category has associated products and was marked inactive.', 'is_active': False}, status=status.HTTP_200_OK)
+                _invalidate_category_caches()
+                return Response(
+                    {
+                        'message': 'Category has associated products or subcategories and was marked inactive.',
+                        'is_active': False,
+                    },
+                    status=status.HTTP_200_OK,
+                )
             category.delete()
-            cache.delete('catalog:categories:v1')
+            _invalidate_category_caches()
             return Response(status=status.HTTP_204_NO_CONTENT)
 
-        # Seller: create a delete change request
+        # Seller deleting an APPROVED category creates a delete change request
         change_req = CategoryChangeRequest.objects.create(
             category=category,
             requested_by=user,
@@ -708,6 +954,80 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
             'message': 'Delete request submitted for admin approval.',
             'change_request_id': str(change_req.id),
         }, status=status.HTTP_202_ACCEPTED)
+
+    @action(detail=False, methods=['post'], url_path='reorder')
+    def reorder(self, request):
+        """POST /catalog/admin/categories/reorder/ — Admin bulk display_order update."""
+        if not self._auth_ok(request) or getattr(request.user, 'role', None) != 'ADMIN':
+            return Response({'error': 'Only administrators can reorder categories.'}, status=status.HTTP_403_FORBIDDEN)
+
+        orders = request.data.get('orders')
+        if not isinstance(orders, list):
+            return Response({'error': '"orders" must be a list of {id, display_order} items.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        updated = 0
+        with transaction.atomic():
+            for item in orders:
+                cat_id = item.get('id') if isinstance(item, dict) else None
+                if not cat_id:
+                    continue
+                try:
+                    order_val = max(0, int(item.get('display_order', 0)))
+                except (TypeError, ValueError):
+                    return Response({'error': f'Invalid display_order for category {cat_id}.'}, status=status.HTTP_400_BAD_REQUEST)
+                updated += Category.objects.filter(id=cat_id).update(display_order=order_val)
+
+        _invalidate_category_caches()
+        return Response({'updated': updated, 'status': 'Categories reordered successfully.'}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='reassign-products')
+    def reassign_products(self, request, pk=None):
+        """
+        POST /catalog/admin/categories/{id}/reassign-products/
+        Admin bulk-moves products from this category (optionally including subcategories)
+        into target_category_id, and optionally archives the empty source category.
+        """
+        if not self._auth_ok(request) or getattr(request.user, 'role', None) != 'ADMIN':
+            return Response({'error': 'Only administrators can reassign products.'}, status=status.HTTP_403_FORBIDDEN)
+
+        source = self.get_object()
+        target_id = request.data.get('target_category_id')
+        if not target_id:
+            return Response({'error': 'target_category_id is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            target = Category.objects.get(id=target_id)
+        except (Category.DoesNotExist, ValueError, TypeError):
+            return Response({'error': 'Target category not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if target.id == source.id:
+            return Response({'error': 'Source and target categories must differ.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not target.is_active or target.approval_status == 'REJECTED':
+            return Response({'error': 'Target category must be active and not rejected.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        include_subcategories = bool(request.data.get('include_subcategories', False))
+        archive_source = bool(request.data.get('archive_source', False))
+
+        source_ids = {source.id}
+        if include_subcategories:
+            source_ids |= source.get_descendant_ids()
+            if target.id in source_ids:
+                return Response({'error': 'Target category cannot be a subcategory being archived.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            moved_count = Product.objects.filter(category_id__in=source_ids).update(category=target)
+            if archive_source:
+                Category.objects.filter(id__in=source_ids).update(is_active=False)
+
+        _invalidate_category_caches()
+        return Response(
+            {
+                'reassigned_count': moved_count,
+                'target_category_id': str(target.id),
+                'archived_source': archive_source,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class CategoryApprovalView(APIView):
@@ -732,7 +1052,7 @@ class CategoryApprovalView(APIView):
         category.approval_status = 'APPROVED'
         category.rejection_reason = ''
         category.save()
-        cache.delete('catalog:categories:v1')
+        _invalidate_category_caches()
         return Response(CategorySerializer(category).data, status=status.HTTP_200_OK)
 
     def delete(self, request, pk):
@@ -748,11 +1068,12 @@ class CategoryApprovalView(APIView):
         category.approval_status = 'REJECTED'
         category.rejection_reason = reason
         category.save()
+        _invalidate_category_caches()
         return Response(CategorySerializer(category).data, status=status.HTTP_200_OK)
 
 
 class ChangeRequestListView(generics.ListAPIView):
-    """Admin-only: list all category change requests."""
+    """List category change requests (all for admin; own for sellers)."""
     serializer_class = CategoryChangeRequestSerializer
     permission_classes = [IsAdminOrSeller]
     pagination_class = None
@@ -761,7 +1082,6 @@ class ChangeRequestListView(generics.ListAPIView):
         user = self.request.user
         qs = CategoryChangeRequest.objects.select_related('category', 'requested_by', 'reviewed_by')
         if getattr(user, 'role', None) == 'SELLER':
-            # Sellers only see their own change requests
             qs = qs.filter(requested_by=user)
         status_filter = self.request.query_params.get('status')
         if status_filter:
@@ -780,7 +1100,7 @@ class ChangeRequestApprovalView(APIView):
         return True
 
     def post(self, request, pk):
-        """Approve a change request — apply the proposed changes."""
+        """Approve a change request — apply the proposed changes safely."""
         if not self._require_admin(request):
             return Response({'error': 'Only administrators can approve change requests.'}, status=status.HTTP_403_FORBIDDEN)
         try:
@@ -792,33 +1112,38 @@ class ChangeRequestApprovalView(APIView):
             return Response({'error': 'This change request has already been reviewed.'}, status=status.HTTP_400_BAD_REQUEST)
 
         if cr.change_type == 'EDIT':
+            if 'parent' in cr.proposed_changes:
+                parent_obj, err_resp = _resolve_parent_or_error(
+                    cr.proposed_changes.get('parent'), instance=cr.category
+                )
+                if err_resp is not None:
+                    return err_resp
+                cr.category.parent = parent_obj
             for key, val in cr.proposed_changes.items():
-                if key in ('name', 'is_active'):
+                if key in ('name', 'is_active', 'description', 'icon'):
                     setattr(cr.category, key, val)
-                elif key == 'parent':
-                    cr.category.parent_id = val
             cr.category.save()
         elif cr.change_type == 'DELETE':
             category = cr.category
-            if category.products.exists():
+            if category.products.exists() or category.subcategories.exists():
                 category.is_active = False
                 category.save()
                 cr.status = 'APPROVED'
                 cr.reviewed_by = request.user
                 cr.reviewed_at = timezone.now()
                 cr.save()
-                cache.delete('catalog:categories:v1')
+                _invalidate_category_caches()
                 return Response(CategoryChangeRequestSerializer(cr).data, status=status.HTTP_200_OK)
             else:
                 category.delete()
-                cache.delete('catalog:categories:v1')
+                _invalidate_category_caches()
                 return Response({'status': 'approved', 'detail': 'Category deleted successfully.'}, status=status.HTTP_200_OK)
 
         cr.status = 'APPROVED'
         cr.reviewed_by = request.user
         cr.reviewed_at = timezone.now()
         cr.save()
-        cache.delete('catalog:categories:v1')
+        _invalidate_category_caches()
         return Response(CategoryChangeRequestSerializer(cr).data, status=status.HTTP_200_OK)
 
     def delete(self, request, pk):

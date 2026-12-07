@@ -1,10 +1,13 @@
 import uuid
 from decimal import Decimal
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils.text import slugify
 
 
 class Category(models.Model):
+    MAX_DEPTH = 3
+
     APPROVAL_CHOICES = [
         ('APPROVED', 'Approved'),
         ('PENDING', 'Pending Approval'),
@@ -22,6 +25,11 @@ class Category(models.Model):
     )
     approval_status = models.CharField(max_length=20, choices=APPROVAL_CHOICES, default='APPROVED')
     rejection_reason = models.TextField(blank=True, default='')
+    description = models.TextField(blank=True, default='')
+    icon = models.CharField(max_length=50, blank=True, default='')
+    image_data = models.TextField(blank=True, null=True)
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    is_featured = models.BooleanField(default=False, db_index=True)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -29,10 +37,81 @@ class Category(models.Model):
     class Meta:
         db_table = 'categories'
         verbose_name_plural = 'categories'
-        ordering = ['name']
+        ordering = ['display_order', 'name']
 
     def __str__(self):
         return self.name
+
+    def get_ancestors(self, include_self=False):
+        """Return ancestor Category instances ordered from root down to parent."""
+        chain = []
+        visited = {self.id} if self.id else set()
+        curr = self.parent
+        while curr is not None:
+            if curr.id in visited:
+                break
+            visited.add(curr.id)
+            chain.append(curr)
+            curr = curr.parent
+        chain.reverse()
+        if include_self:
+            chain.append(self)
+        return chain
+
+    def get_descendant_ids(self):
+        """Return set of all descendant category UUIDs using cycle-safe BFS."""
+        if not self.id or self._state.adding:
+            return set()
+        visited = {self.id}
+        descendants = set()
+        frontier = [self.id]
+        while frontier:
+            child_ids = list(
+                Category.objects.filter(parent_id__in=frontier).values_list('id', flat=True)
+            )
+            next_frontier = []
+            for cid in child_ids:
+                if cid not in visited:
+                    visited.add(cid)
+                    descendants.add(cid)
+                    next_frontier.append(cid)
+            frontier = next_frontier
+        return descendants
+
+    def get_subtree_max_depth(self):
+        """Return depth of the deepest branch under self (1 if leaf)."""
+        if not self.id or self._state.adding:
+            return 1
+        visited = {self.id}
+        depth = 1
+        frontier = [self.id]
+        while frontier:
+            child_ids = list(
+                Category.objects.filter(parent_id__in=frontier).values_list('id', flat=True)
+            )
+            next_frontier = [cid for cid in child_ids if cid not in visited]
+            if not next_frontier:
+                break
+            visited.update(next_frontier)
+            frontier = next_frontier
+            depth += 1
+        return depth
+
+    def clean(self):
+        super().clean()
+        if self.parent_id:
+            if self.id and self.parent_id == self.id:
+                raise ValidationError({'parent': 'A category cannot be its own parent.'})
+            descendants = self.get_descendant_ids()
+            if self.parent_id in descendants:
+                raise ValidationError({'parent': 'Cannot assign a descendant category as parent (cycle detected).'})
+            if self.parent:
+                parent_depth = len(self.parent.get_ancestors(include_self=True))
+                subtree_depth = self.get_subtree_max_depth()
+                if parent_depth + subtree_depth > self.MAX_DEPTH:
+                    raise ValidationError(
+                        {'parent': f'Maximum category nesting depth is {self.MAX_DEPTH} levels.'}
+                    )
 
     def save(self, *args, **kwargs):
         if not self.slug:
