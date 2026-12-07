@@ -565,3 +565,92 @@ class TestCategoryImprovements:
         assert resp.status_code == status.HTTP_200_OK
         cat.refresh_from_db()
         assert cat.is_featured is True
+
+    def test_remove_category_with_products_and_promoted_subcategories(self):
+        dest = CategoryFactory(name='General Gear', slug='general-gear')
+        parent = CategoryFactory(name='Outdoor Parent', slug='outdoor-parent')
+        child = CategoryFactory(name='Tents', slug='tents', parent=parent)
+        prod = ProductFactory(category=parent)
+
+        self.client.force_authenticate(user=self.admin)
+        remove_url = reverse('admin-category-remove', kwargs={'pk': parent.id})
+
+        missing_target = self.client.post(remove_url, {'mode': 'delete'}, format='json')
+        assert missing_target.status_code == status.HTTP_400_BAD_REQUEST
+        assert missing_target.data['code'] == 'requires_target'
+
+        ok_resp = self.client.post(
+            remove_url,
+            {'mode': 'delete', 'target_category_id': str(dest.id), 'subcategory_action': 'promote'},
+            format='json',
+        )
+        assert ok_resp.status_code == status.HTTP_200_OK
+        assert ok_resp.data['deleted'] is True
+        assert ok_resp.data['moved_products'] == 1
+        assert not Category.objects.filter(id=parent.id).exists()
+        prod.refresh_from_db()
+        child.refresh_from_db()
+        assert prod.category_id == dest.id
+        assert child.parent_id is None
+
+    def test_remove_category_cascade_subcategories(self):
+        dest = CategoryFactory(name='Archive Dest', slug='archive-dest')
+        parent = CategoryFactory(name='Del Parent', slug='del-parent')
+        child = CategoryFactory(name='Del Child', slug='del-child', parent=parent)
+        prod = ProductFactory(category=child)
+
+        self.client.force_authenticate(user=self.admin)
+        resp = self.client.post(
+            reverse('admin-category-remove', kwargs={'pk': parent.id}),
+            {'mode': 'delete', 'target_category_id': str(dest.id), 'subcategory_action': 'delete_all'},
+            format='json',
+        )
+        assert resp.status_code == status.HTTP_200_OK
+        assert not Category.objects.filter(id__in=[parent.id, child.id]).exists()
+        prod.refresh_from_db()
+        assert prod.category_id == dest.id
+
+    def test_seller_can_remove_own_rejected_category_with_own_products_and_keep_cr_snapshot(self):
+        dest = CategoryFactory(name='Bags', slug='bags-dest', approval_status='APPROVED')
+        rejected = CategoryFactory(
+            name='workwear',
+            slug='workwear-rm',
+            owner=self.seller,
+            approval_status='REJECTED',
+            is_active=False,
+        )
+        own_prod = ProductFactory(category=rejected, seller=self.seller)
+        cr = CategoryChangeRequest.objects.create(
+            category=rejected,
+            requested_by=self.seller,
+            change_type='EDIT',
+            status='APPROVED',
+            proposed_changes={'name': 'workwear'},
+        )
+        # Simulate pre-0012 row without snapshot
+        CategoryChangeRequest.objects.filter(id=cr.id).update(category_name_snapshot='')
+
+        self.client.force_authenticate(user=self.seller)
+        resp = self.client.post(
+            reverse('admin-category-remove', kwargs={'pk': rejected.id}),
+            {'mode': 'delete', 'target_category_id': str(dest.id)},
+            format='json',
+        )
+        assert resp.status_code == status.HTTP_200_OK
+        assert resp.data['deleted'] is True
+        assert not Category.objects.filter(id=rejected.id).exists()
+        own_prod.refresh_from_db()
+        assert own_prod.category_id == dest.id
+        cr.refresh_from_db()
+        assert cr.category is None
+        assert cr.category_name_snapshot == 'workwear'
+
+        # Cannot remove if another seller's product is inside
+        other_rej = CategoryFactory(name='Mixed Draft', slug='mixed-draft', owner=self.seller, approval_status='REJECTED')
+        ProductFactory(category=other_rej, seller=self.other_seller)
+        blocked = self.client.post(
+            reverse('admin-category-remove', kwargs={'pk': other_rej.id}),
+            {'mode': 'delete', 'target_category_id': str(dest.id)},
+            format='json',
+        )
+        assert blocked.status_code == status.HTTP_403_FORBIDDEN

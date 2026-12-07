@@ -1042,6 +1042,189 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
         kwargs['partial'] = True
         return self.update(request, *args, **kwargs)
 
+    def _snapshot_and_close_pending_crs(self, category_ids, reviewer, reason):
+        for cr in CategoryChangeRequest.objects.filter(category_id__in=category_ids).select_related('category'):
+            update_fields = []
+            if cr.category and not cr.category_name_snapshot:
+                cr.category_name_snapshot = cr.category.name
+                update_fields.append('category_name_snapshot')
+            if cr.status == 'PENDING' and reviewer is not None:
+                cr.status = 'REJECTED'
+                cr.rejection_reason = reason
+                cr.reviewed_by = reviewer
+                cr.reviewed_at = timezone.now()
+                update_fields.extend(['status', 'rejection_reason', 'reviewed_by', 'reviewed_at'])
+            if update_fields:
+                cr.save(update_fields=update_fields)
+
+    def _create_delete_change_request(self, category, user):
+        if CategoryChangeRequest.objects.filter(
+            category=category, change_type='DELETE', status='PENDING'
+        ).exists():
+            return Response(
+                {'error': 'A delete request for this category is already pending admin review.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        change_req = CategoryChangeRequest.objects.create(
+            category=category,
+            category_name_snapshot=category.name,
+            requested_by=user,
+            change_type='DELETE',
+        )
+        return Response({
+            'message': 'Delete request submitted for admin approval.',
+            'change_request_id': str(change_req.id),
+        }, status=status.HTTP_202_ACCEPTED)
+
+    def _remove_category_with_options(self, request, category):
+        user = request.user
+        is_admin = getattr(user, 'role', None) == 'ADMIN'
+        can_delete_directly = is_admin or (
+            category.owner_id == user.id and category.approval_status in ('PENDING', 'REJECTED')
+        )
+        if not can_delete_directly:
+            if category.approval_status == 'APPROVED':
+                return self._create_delete_change_request(category, user)
+            return Response({'error': 'You do not have permission to delete this category.'}, status=status.HTTP_403_FORBIDDEN)
+
+        raw_data = request.data if isinstance(request.data, dict) else {}
+        mode = (raw_data.get('mode') or request.query_params.get('mode') or 'delete').strip().lower()
+        if mode == 'deactivate':
+            category.is_active = False
+            category.save(update_fields=['is_active', 'updated_at'])
+            _invalidate_category_caches()
+            return Response(
+                {
+                    'message': f'Category "{category.name}" was marked inactive.',
+                    'is_active': False,
+                    'deleted': False,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        subcategory_action = (
+            raw_data.get('subcategory_action') or request.query_params.get('subcategory_action') or 'promote'
+        ).strip().lower()
+        if subcategory_action not in ('promote', 'move', 'delete_all'):
+            return Response(
+                {'error': 'Invalid subcategory_action. Must be "promote", "move", or "delete_all".'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        direct_children = list(category.subcategories.select_related('parent').all())
+        descendant_ids = category.get_descendant_ids() if direct_children else set()
+        affected_cat_ids = (
+            ({category.id} | descendant_ids) if (direct_children and subcategory_action == 'delete_all') else {category.id}
+        )
+
+        if not is_admin and direct_children:
+            if subcategory_action == 'delete_all':
+                if Category.objects.filter(id__in=descendant_ids).exclude(
+                    owner=user, approval_status__in=('PENDING', 'REJECTED')
+                ).exists():
+                    return Response(
+                        {'error': 'You can only cascade-delete your own unapproved subcategories.'},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+            elif any(child.owner_id != user.id and child.approval_status != 'APPROVED' for child in direct_children):
+                return Response(
+                    {'error': 'Subcategories owned by other users must be moved by an administrator.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        target_id = raw_data.get('target_category_id') or request.query_params.get('target_category_id')
+        target = None
+        if target_id:
+            try:
+                target = Category.objects.get(id=target_id)
+            except (Category.DoesNotExist, ValueError, TypeError):
+                return Response({'error': 'Target category not found.'}, status=status.HTTP_404_NOT_FOUND)
+            if target.id == category.id or target.id in descendant_ids:
+                return Response(
+                    {'error': 'Target category cannot be the category being deleted or its subcategory.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not target.is_active or target.approval_status == 'REJECTED':
+                return Response(
+                    {'error': 'Target category must be active and not rejected.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not is_admin and target.approval_status != 'APPROVED' and target.owner_id != user.id:
+                return Response(
+                    {'error': 'Cannot move items into another seller’s unapproved category.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        products_qs = Product.objects.filter(category_id__in=affected_cat_ids)
+        product_count = products_qs.count()
+        if product_count > 0:
+            if not is_admin and products_qs.exclude(seller=user).exists():
+                return Response(
+                    {'error': 'This category contains products from other sellers. Ask an administrator to reassign them.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if target is None:
+                return Response(
+                    {
+                        'error': f'Category "{category.name}" has {product_count} product(s). Select a destination category to move them before deleting.',
+                        'code': 'requires_target',
+                        'product_count': product_count,
+                        'subcategory_count': len(direct_children),
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        if direct_children:
+            if subcategory_action == 'move':
+                if target is None:
+                    return Response(
+                        {'error': 'Select a destination category to move subcategories into.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                for child in direct_children:
+                    try:
+                        validate_category_parent(child, target, user=user)
+                        validate_unique_category_name(child.name, target, exclude_id=child.id)
+                    except DRFValidationError as exc:
+                        return Response({'error': _extract_validation_message(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            elif subcategory_action == 'promote':
+                for child in direct_children:
+                    err_resp = _validate_unique_name_or_error(child.name, category.parent, exclude_id=child.id)
+                    if err_resp is not None:
+                        return err_resp
+
+        cat_name = category.name
+        with transaction.atomic():
+            self._snapshot_and_close_pending_crs(
+                affected_cat_ids,
+                reviewer=user,
+                reason=f'Category "{cat_name}" was deleted.',
+            )
+            moved_products = products_qs.update(category=target) if product_count > 0 else 0
+            if direct_children:
+                if subcategory_action == 'promote':
+                    for child in direct_children:
+                        child.parent = category.parent
+                        child.save()
+                elif subcategory_action == 'move':
+                    for child in direct_children:
+                        child.parent = target
+                        child.save()
+                elif subcategory_action == 'delete_all':
+                    Category.objects.filter(id__in=descendant_ids).delete()
+            category.delete()
+
+        _invalidate_category_caches()
+        return Response(
+            {
+                'deleted': True,
+                'moved_products': moved_products,
+                'subcategory_action': subcategory_action if direct_children else None,
+                'message': f'Category "{cat_name}" deleted permanently.',
+            },
+            status=status.HTTP_200_OK,
+        )
+
     def destroy(self, request, *args, **kwargs):
         if not self._auth_ok(request):
             return Response({'error': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
@@ -1049,6 +1232,18 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
         user = request.user
         is_admin = getattr(user, 'role', None) == 'ADMIN'
         category = self.get_object()
+
+        raw_data = request.data if isinstance(request.data, dict) else {}
+        has_explicit_options = bool(
+            raw_data.get('mode')
+            or request.query_params.get('mode')
+            or raw_data.get('target_category_id')
+            or request.query_params.get('target_category_id')
+            or raw_data.get('subcategory_action')
+            or request.query_params.get('subcategory_action')
+        )
+        if has_explicit_options:
+            return self._remove_category_with_options(request, category)
 
         # Admins, or sellers deleting their own unapproved (PENDING/REJECTED) drafts
         can_delete_directly = is_admin or (
@@ -1068,29 +1263,27 @@ class AdminCategoryViewSet(viewsets.ModelViewSet):
                     },
                     status=status.HTTP_200_OK,
                 )
+            self._snapshot_and_close_pending_crs(
+                {category.id},
+                reviewer=user,
+                reason=f'Category "{category.name}" was deleted.',
+            )
             category.delete()
             _invalidate_category_caches()
             return Response(status=status.HTTP_204_NO_CONTENT)
 
-        if CategoryChangeRequest.objects.filter(
-            category=category, change_type='DELETE', status='PENDING'
-        ).exists():
-            return Response(
-                {'error': 'A delete request for this category is already pending admin review.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        return self._create_delete_change_request(category, user)
 
-        # Seller deleting an APPROVED category creates a delete change request
-        change_req = CategoryChangeRequest.objects.create(
-            category=category,
-            category_name_snapshot=category.name,
-            requested_by=user,
-            change_type='DELETE',
-        )
-        return Response({
-            'message': 'Delete request submitted for admin approval.',
-            'change_request_id': str(change_req.id),
-        }, status=status.HTTP_202_ACCEPTED)
+    @action(detail=True, methods=['post'], url_path='remove')
+    def remove(self, request, pk=None):
+        """
+        POST /catalog/admin/categories/{id}/remove/
+        Safely delete a category, reassigning associated products and promoting/moving/deleting subcategories.
+        """
+        if not self._auth_ok(request):
+            return Response({'error': 'Forbidden'}, status=status.HTTP_403_FORBIDDEN)
+        category = self.get_object()
+        return self._remove_category_with_options(request, category)
 
     @action(detail=False, methods=['post'], url_path='reorder')
     def reorder(self, request):
